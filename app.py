@@ -1,0 +1,828 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+MY VPN — Telegram-бот подписки в стиле KROT VPN (для Happ).
+
+Один процесс = Telegram-бот (long polling) + HTTP-сервер подписки.
+Зависимости: только стандартная библиотека Python (+ необязательно segno для QR).
+
+Переменные окружения (см. .env.example):
+  BOT_TOKEN          токен бота от @BotFather
+  ADMIN_ID           твой numeric Telegram ID (необязательно: первым /start станет админ)
+  SERVICE_NAME       название подписки в Happ, например "KROT VPN"
+  SUPPORT_USERNAME   юзернейм поддержки без @ (для кнопки и заголовка support-url)
+  PUBLIC_BASE_URL    публичный URL сервиса, например https://myvpn.onrender.com
+                     (на Render подхватится сам из RENDER_EXTERNAL_URL)
+  PORT               порт HTTP-сервера (Render выставляет сам)
+  DISABLE_TELEGRAM=1 не запускать бота (только сервер подписки, для тестов/превью)
+"""
+import base64
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import urllib.parse as up
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import segno  # optional, for QR pictures
+except Exception:
+    segno = None
+
+# ----------------------------- config -----------------------------
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+try:
+    ADMIN_ID = int(os.environ.get("ADMIN_ID", "0") or 0)
+except ValueError:
+    ADMIN_ID = 0
+SERVICE_NAME = os.environ.get("SERVICE_NAME", "MY VPN").strip() or "MY VPN"
+SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "").strip().lstrip("@")
+PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+PORT = int(os.environ.get("PORT", "8000") or 8000)
+DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.db"))
+DISABLE_TELEGRAM = os.environ.get("DISABLE_TELEGRAM", "") == "1"
+TRIAL_DAYS = int(os.environ.get("TRIAL_DAYS", "5") or 5)
+TRAFFIC_LIMIT_BYTES = 15 * 1024 * 1024 * 1024  # 15 GB как у KROT
+
+SOURCE_URLS = {
+    "main": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/vless.txt",
+    "mobile": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/mobile.txt",
+    "DE": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/by-country/DE.txt",
+    "NL": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/by-country/NL.txt",
+    "FI": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/by-country/FI.txt",
+}
+
+GROUPS = [
+    ("⚡ Автовыбор", "auto"),
+    ("💻 При глушилках", "glue"),
+    ("🇷🇺 YouTube без рекламы", "youtube"),
+    ("🔒 DE Германия · усиленная защита", "de"),
+]
+
+# ----------------------------- db -----------------------------
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+def init_db():
+    con = db()
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            tg_id INTEGER PRIMARY KEY,
+            username TEXT DEFAULT '',
+            token TEXT UNIQUE NOT NULL,
+            created_at INTEGER NOT NULL,
+            trial_end INTEGER NOT NULL,
+            extend_until INTEGER DEFAULT 0,
+            banned INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS manual_servers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            link TEXT UNIQUE NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS state (
+            tg_id INTEGER PRIMARY KEY,
+            mode TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS kv (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        );
+    """)
+    con.commit(); con.close()
+
+def kv_get(key, default=None):
+    con = db(); cur = con.execute("SELECT value FROM kv WHERE key=?", (key,))
+    r = cur.fetchone(); con.close()
+    return r["value"] if r else default
+
+def kv_set(key, value):
+    con = db()
+    con.execute("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    con.commit(); con.close()
+
+def is_admin(tg_id):
+    if ADMIN_ID:
+        return int(tg_id) == ADMIN_ID
+    claimed = kv_get("admin_id")
+    return bool(claimed) and int(claimed) == int(tg_id)
+
+def maybe_claim_admin(tg_id):
+    if ADMIN_ID or kv_get("admin_id"):
+        return
+    kv_set("admin_id", str(int(tg_id)))
+    print(f"[bot] Первый пользователь (id={tg_id}) стал админом. Зафиксируй ADMIN_ID={tg_id} в env.", flush=True)
+
+def get_or_create_user(tg_id, username=""):
+    tg_id = int(tg_id)
+    con = db()
+    row = con.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+    if row:
+        if username and username != (row["username"] or ""):
+            con.execute("UPDATE users SET username=? WHERE tg_id=?", (username, tg_id)); con.commit()
+            row = con.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+        con.close(); return dict(row)
+    now = int(time.time())
+    token = secrets.token_urlsafe(24)
+    con.execute("INSERT INTO users(tg_id,username,token,created_at,trial_end) VALUES(?,?,?,?,?)",
+                (tg_id, username or "", token, now, now + TRIAL_DAYS * 86400))
+    con.commit()
+    row = con.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+    con.close(); return dict(row)
+
+def user_expire(u):
+    return max(int(u.get("trial_end") or 0), int(u.get("extend_until") or 0))
+
+def user_active(u):
+    return bool(u) and not u.get("banned") and user_expire(u) > int(time.time())
+
+def fmt_date(ts):
+    try:
+        return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+    except Exception:
+        return "—"
+
+def public_base(req_base=""):
+    return (PUBLIC_BASE_URL or req_base or "").rstrip("/")
+
+def sub_url_for(user, req_base=""):
+    base = public_base(req_base)
+    if not base:
+        return "https://ТВОЙ-СЕРВЕР/sub/" + user["token"]
+    return base + "/sub/" + user["token"]
+
+# ----------------------------- vless parse / Happ outbound -----------------------------
+def parse_vless(link):
+    link = (link or "").strip()
+    if not link.lower().startswith("vless://"):
+        return None
+    try:
+        u = up.urlparse(link)
+        uuid = up.unquote(u.username or "").strip()
+        host = (u.hostname or "").strip().lower()
+        port = u.port or 443
+        q = {k: v[0] for k, v in up.parse_qs(u.query).items()}
+        name = up.unquote(u.fragment or "")
+    except Exception:
+        return None
+    if not uuid or not host:
+        return None
+    return {
+        "raw": link, "uuid": uuid, "host": host, "port": int(port),
+        "security": (q.get("security") or "none").lower(),
+        "transport": (q.get("type") or "tcp").lower() if (q.get("type") or "tcp").lower() != "raw" else "tcp",
+        "flow": q.get("flow") or "",
+        "encryption": q.get("encryption") or "none",
+        "sni": q.get("sni") or q.get("serverName") or "",
+        "fp": q.get("fp") or "chrome",
+        "pbk": q.get("pbk") or q.get("publicKey") or "",
+        "sid": q.get("sid") or q.get("shortId") or "",
+        "path": up.unquote(q.get("path") or ""),
+        "host_header": q.get("host") or "",
+        "service_name": q.get("serviceName") or "",
+        "mode": q.get("mode") or "",
+        "insecure": (q.get("allowInsecure") or q.get("insecure") or "") == "1",
+        "alpn": q.get("alpn") or "",
+        "orig_name": name,
+    }
+
+def valid(c):
+    if not c or c["security"] not in ("reality", "tls"):
+        return False
+    if c["transport"] not in ("tcp", "ws", "xhttp", "grpc"):
+        return False
+    if c["security"] == "reality" and not c["pbk"]:
+        return False
+    if c["insecure"]:  # TLS без проверки сертификата — дроп (MITM)
+        return False
+    if c["encryption"] not in ("none", ""):
+        return False
+    if c["flow"] not in ("", "xtls-rprx-vision", "xtls-rprx-vision-udp443"):
+        return False
+    return True
+
+def to_happ_outbound(c, tag):
+    ss = {"network": c["transport"], "security": c["security"]}
+    if c["security"] == "reality":
+        rs = {"fingerprint": c["fp"] or "chrome", "publicKey": c["pbk"], "serverName": c["sni"], "show": False}
+        if c["sid"]:
+            rs["shortId"] = c["sid"]
+        ss["realitySettings"] = rs
+    elif c["security"] == "tls":
+        ts = {"serverName": c["sni"] or c["host_header"] or c["host"], "fingerprint": c["fp"] or "chrome", "allowInsecure": False}
+        if c.get("alpn"):
+            ts["alpn"] = [a.strip() for a in c["alpn"].split(",") if a.strip()]
+        ss["tlsSettings"] = ts
+    t = c["transport"]
+    if t == "tcp":
+        ss["tcpSettings"] = {"header": {"type": "none"}}
+    elif t == "ws":
+        wss = {"path": c.get("path") or "/"}
+        h = c.get("host_header") or c.get("sni")
+        if h:
+            wss["headers"] = {"Host": h}
+        ss["wsSettings"] = wss
+    elif t == "xhttp":
+        xs = {"path": c.get("path") or "/"}
+        if c.get("host_header"):
+            xs["host"] = c["host_header"]
+        if c.get("mode"):
+            xs["mode"] = c["mode"]
+        ss["xhttpSettings"] = xs
+    elif t == "grpc":
+        sn = c.get("service_name") or (c.get("path") or "").lstrip("/") or "gun"
+        ss["grpcSettings"] = {"serviceName": sn, "multiMode": False}
+    return {"tag": tag, "protocol": "vless",
+            "settings": {"address": c["host"], "port": c["port"], "id": c["uuid"],
+                         "encryption": "none", "flow": c.get("flow") or "", "level": 8, "security": "auto"},
+            "streamSettings": ss}
+
+def country_of(c):
+    name = c.get("orig_name") or ""
+    letters = [ch for ch in name if 127462 <= ord(ch) <= 127487]
+    if len(letters) >= 2:
+        return "".join(chr(ord(ch) - 127462 + 65) for ch in letters[:2])
+    m = re.search(r"\b([A-Z]{2})\b", name.upper())
+    if m and m.group(1) in ("DE", "NL", "FI", "FR", "GB", "US", "PL", "SE", "LV", "LT", "EE", "RU", "JP", "SG", "HK", "CA", "TR", "ES", "IT"):
+        return m.group(1)
+    return "XX"
+
+def dedup_key(c):
+    return (c["uuid"].lower(), c["host"], c["port"], c["security"], (c.get("sni") or "").lower(),
+            c.get("pbk") or "", c["transport"], c.get("path") or "", c.get("host_header") or "")
+
+def pref(c):
+    return (0 if c["security"] == "reality" else 1,
+            {"tcp": 0, "xhttp": 1, "ws": 2, "grpc": 3}.get(c["transport"], 9),
+            0 if c["port"] == 443 else 1)
+
+def fetch_text(url, timeout=25, cap=3_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (vpn-sub-bot)"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(cap).decode("utf-8", errors="ignore")
+
+def parse_links(text):
+    out, seen = [], set()
+    for m in re.finditer(r"vless://[^\s\"'<>`]+", text or ""):
+        link = m.group(0).rstrip(",;)\]}")
+        c = parse_vless(link)
+        if valid(c):
+            k = dedup_key(c)
+            if k not in seen:
+                seen.add(k); out.append(c)
+    return out
+
+def take_mixed(pool, n):
+    pool = sorted(pool, key=pref)
+    out, seen = [], set()
+    def add(lst, lim):
+        cnt = 0
+        for c in lst:
+            if cnt >= lim or len(out) >= n:
+                break
+            k = dedup_key(c)
+            if k not in seen:
+                seen.add(k); out.append(c); cnt += 1
+    seg = max(1, n // 4)
+    add([c for c in pool if c["security"] == "reality" and c["transport"] == "tcp"], seg)
+    add([c for c in pool if c["transport"] in ("xhttp", "ws")], seg)
+    add([c for c in pool if c["security"] == "tls" and c["transport"] == "tcp"], seg)
+    add(pool, n)
+    return out[:n]
+
+def refresh_servers():
+    """Скачать публичные списки и разложить по группам как на фото KROT."""
+    data = {}
+    raw_counts = {}
+    for key, url in SOURCE_URLS.items():
+        try:
+            lst = parse_links(fetch_text(url))
+        except Exception as e:
+            print(f"[sources] {key} fetch failed: {e}", flush=True)
+            lst = []
+        data[key] = lst; raw_counts[key] = len(lst)
+    main_sorted = sorted(data.get("main", []), key=pref)
+    # Автовыбор: микс reality/tcp + xhttp/ws/tls
+    auto = take_mixed(data.get("main", []) + data.get("DE", []) + data.get("NL", []), 36)
+    # При глушилках: мобильный (белые списки) список + xhttp/ws/tls из основного
+    glue_seen = set(); glue = []
+    for c in data.get("mobile", []):
+        k = dedup_key(c)
+        if k not in glue_seen:
+            glue_seen.add(k); glue.append(c)
+    for c in sorted(data.get("main", []), key=pref):
+        if len(glue) >= 40:
+            break
+        if c["transport"] in ("xhttp", "ws") or c["security"] == "tls":
+            k = dedup_key(c)
+            if k not in glue_seen:
+                glue_seen.add(k); glue.append(c)
+    # YouTube без рекламы: ближайшие страны NL/DE/FI
+    yt_pool = data.get("NL", []) + data.get("DE", []) + data.get("FI", [])
+    youtube = take_mixed(yt_pool, 24)
+    # DE усиленная защита: Германия, только Reality+TCP
+    de_pool = [c for c in data.get("DE", []) if c["security"] == "reality" and c["transport"] == "tcp"]
+    if len(de_pool) < 5:
+        de_pool += [c for c in main_sorted if country_of(c) == "DE" and c["security"] == "reality" and c["transport"] == "tcp"]
+    de_seen, de = set(), []
+    for c in sorted(de_pool, key=pref):
+        k = dedup_key(c)
+        if k not in de_seen:
+            de_seen.add(k); de.append(c)
+        if len(de) >= 12:
+            break
+    cache = {"updated_at": int(time.time()), "counts": raw_counts,
+             "cats": {"auto": auto, "glue": glue[:40], "youtube": youtube, "de": de}}
+    kv_set("servers_cache", json.dumps(cache))
+    print(f"[sources] refreshed: {raw_counts} -> auto={len(auto)} glue={len(glue)} youtube={len(youtube)} de={len(de)}", flush=True)
+    return cache
+
+def get_cache():
+    raw = kv_get("servers_cache")
+    if raw:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
+    return {"updated_at": 0, "counts": {}, "cats": {"auto": [], "glue": [], "youtube": [], "de": []}}
+
+def cache_stale(cache):
+    return int(time.time()) - int(cache.get("updated_at") or 0) > 3 * 3600
+
+def refresh_loop():
+    while True:
+        try:
+            cache = get_cache()
+            if cache_stale(cache):
+                refresh_servers()
+        except Exception as e:
+            print(f"[sources] refresh error: {e}", flush=True)
+        time.sleep(300)
+
+def manual_servers():
+    con = db()
+    rows = con.execute("SELECT link FROM manual_servers ORDER BY id").fetchall()
+    con.close()
+    out = []
+    for r in rows:
+        c = parse_vless(r["link"])
+        if valid(c):
+            out.append(c)
+    return out
+
+def make_profile(remarks, servers):
+    obs = [to_happ_outbound(c, tag=f"s-{i+1}") for i, c in enumerate(servers)]
+    return {
+        "remarks": remarks,
+        "api": {"listen": "[::1]:10085", "services": ["StatsService"], "tag": "api"},
+        "dns": {"hosts": {"domain:googleapis.cn": "googleapis.com"}, "queryStrategy": "UseIP",
+                "servers": ["1.1.1.1", {"address": "1.1.1.1", "domains": [], "port": 53},
+                            {"address": "8.8.8.8", "domains": ["domain:bank.com", "domain:gov.ru", "domain:ru", "domain:su", "domain:рф", "domain:xn--p1ai"], "port": 53}]},
+        "inbounds": [{"listen": "127.0.0.1", "port": 10808, "protocol": "socks",
+                      "settings": {"accounts": [{"user": "happ-socks", "pass": "happ"}], "auth": "password", "udp": True, "userLevel": 8},
+                      "sniffing": {"destOverride": ["http", "tls", "quic"], "enabled": True}, "tag": "socks"}],
+        "log": {"access": "/data/user/0/com.happproxy/files/logs/access/access_log.txt", "dnsLog": True,
+                "error": "/data/user/0/com.happproxy/files/logs/error/error_log.txt", "loglevel": "warning"},
+        "outbounds": obs + [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}],
+        "observatory": {"subjectSelector": ["s-"], "probeUrl": "https://www.gstatic.com/generate_204", "probeInterval": "24h", "enableConcurrency": True},
+        "policy": {"levels": {"8": {"connIdle": 300, "downlinkOnly": 1, "handshake": 4, "uplinkOnly": 1}},
+                   "system": {"statsOutboundUplink": True, "statsOutboundDownlink": True}},
+        "routing": {"domainStrategy": "IPIfNonMatch",
+                    "balancers": [{"tag": "auto", "selector": ["s-"], "strategy": {"type": "leastPing"}}],
+                    "rules": [
+                        {"domain": ["geosite:category-ads-all"], "outboundTag": "block"},
+                        {"domain": ["domain:bank.com", "domain:gov.ru", "domain:ru", "domain:su", "domain:рф", "domain:xn--p1ai"], "outboundTag": "direct"},
+                        {"ip": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255"], "outboundTag": "direct"},
+                        {"network": "tcp,udp", "balancerTag": "auto"}]},
+        "stats": {},
+    }
+
+def generate_profiles():
+    cache = get_cache()
+    cats = dict(cache.get("cats") or {})
+    man = manual_servers()
+    if man:
+        cats["auto"] = man + list(cats.get("auto") or [])
+        cats["glue"] = man + list(cats.get("glue") or [])
+    profiles = []
+    for title, key in GROUPS:
+        servers = cats.get(key) or []
+        if servers:
+            profiles.append(make_profile(title, servers))
+    return profiles
+
+# ----------------------------- HTTP subscription server -----------------------------
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype="text/plain; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = up.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        req_base = f"{self.headers.get('X-Forwarded-Proto', 'https')}://{self.headers.get('Host', '')}"
+        if path == "/health":
+            cache = get_cache()
+            con = db(); n = con.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]; con.close()
+            self._send(200, json.dumps({"ok": True, "users": n, "servers_updated": cache.get("updated_at"),
+                                        "servers_counts": (cache.get("cats") and {k: len(v) for k, v in cache["cats"].items()}) or {}}))
+            return
+        if path.startswith("/sub/"):
+            token = path[len("/sub/"):]
+            con = db()
+            row = con.execute("SELECT * FROM users WHERE token=?", (token,)).fetchone()
+            con.close()
+            if not row:
+                self._send(404, "unknown token"); return
+            user = dict(row)
+            if user.get("banned"):
+                self._send(403, "banned"); return
+            if not user_active(user):
+                self._send(403, "expired"); return
+            cache = get_cache()
+            if cache_stale(cache):
+                threading.Thread(target=refresh_servers, daemon=True).start()
+            profiles = generate_profiles()
+            body = json.dumps(profiles, ensure_ascii=False)
+            headers = {
+                "profile-title": SERVICE_NAME,
+                "profile-update-interval": "3",
+                "subscription-userinfo": f"upload=0; download=0; total={TRAFFIC_LIMIT_BYTES}; expire={user_expire(user)}",
+            }
+            if SUPPORT_USERNAME:
+                headers["support-url"] = f"https://t.me/{SUPPORT_USERNAME}"
+            self._send(200, body, "application/json; charset=utf-8", headers)
+            return
+        # landing
+        name = html.escape(SERVICE_NAME)
+        page = f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<title>{name}</title><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>body{{font-family:system-ui,sans-serif;background:#0f1115;color:#eee;max-width:640px;margin:40px auto;padding:0 16px;line-height:1.55}}
+.card{{background:#171b22;border-radius:14px;padding:20px}}code{{background:#000;padding:2px 6px;border-radius:6px}}a{{color:#7cc4ff}}</style></head>
+<body><div class="card"><h1>🔒 {name}</h1>
+<p>Подписка для Happ выдаётся в Telegram-боте сервиса.</p>
+<ol><li>Открой бота и нажми <b>«🚀 Получить подписку»</b> — новичкам даётся бесплатный пробник на {TRIAL_DAYS} дней.</li>
+<li>Скопируй ссылку-подписку из бота.</li>
+<li>В Happ: <b>Подписки → «+» → Ссылка</b> — вставь ссылку и обнови.</li></ol>
+<p>Внутри: ⚡ Автовыбор · 💻 При глушилках · 🇷🇺 YouTube без рекламы · 🔒 DE усиленная защита.</p>
+</div></body></html>"""
+        self._send(200, page, "text/html; charset=utf-8")
+
+def start_http():
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"[http] listening on 0.0.0.0:{PORT}", flush=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+# ----------------------------- Telegram bot (stdlib only) -----------------------------
+def tg_api(method, payload=None, files=None):
+    if not BOT_TOKEN:
+        return None
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    try:
+        if files:
+            boundary = "----vpnbot" + secrets.token_hex(8)
+            parts = []
+            for key, val in (payload or {}).items():
+                parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{val}\r\n".encode())
+            for key, (fname, data, ctype) in files.items():
+                parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"; filename=\"{fname}\"\r\nContent-Type: {ctype}\r\n\r\n".encode() + data + b"\r\n")
+            parts.append(f"--{boundary}--\r\n".encode())
+            body = b"".join(parts)
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        else:
+            body = json.dumps(payload or {}).encode()
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        print(f"[tg] {method} failed: {e}", flush=True)
+        return None
+
+def send_msg(chat_id, text, markup=None):
+    p = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if markup:
+        p["reply_markup"] = markup
+    return tg_api("sendMessage", p)
+
+def answer_cb(cb_id, text=""):
+    return tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text})
+
+def kb(rows):
+    return {"inline_keyboard": [[{"text": t, "callback_data": d} if not t.startswith("url:") else {"text": t[4:], "url": d} for t, d in row] for row in rows]}
+
+def main_menu(tg_id):
+    rows = [
+        [("🚀 Получить подписку", "get_sub"), ("📋 Ссылка для Happ", "copy_link")],
+        [("📱 QR-код", "qr"), ("⏳ Мой срок", "status")],
+        [("▶️ Как подключить в Happ", "howto")],
+    ]
+    if SUPPORT_USERNAME:
+        rows.append([(f"url:💬 Поддержка @{SUPPORT_USERNAME}", f"https://t.me/{SUPPORT_USERNAME}")])
+    if is_admin(tg_id):
+        rows.append([("👑 Админка (только ты)", "admin_menu")])
+    return kb(rows)
+
+def admin_menu_kb():
+    return kb([
+        [("📊 Статистика", "admin_stats"), ("🔄 Обновить серверы", "admin_refresh")],
+        [("👥 Пользователи", "admin_users"), ("➕ Добавить сервер", "admin_add")],
+        [("🖥 Серверы вручную", "admin_servers")],
+        [("📣 Рассылка всем", "admin_broadcast")],
+        [("🏠 Меню юзера", "back_menu")],
+    ])
+
+def set_state(tg_id, mode):
+    con = db()
+    if mode:
+        con.execute("INSERT INTO state(tg_id,mode) VALUES(?,?) ON CONFLICT(tg_id) DO UPDATE SET mode=excluded.mode", (int(tg_id), mode))
+    else:
+        con.execute("DELETE FROM state WHERE tg_id=?", (int(tg_id),))
+    con.commit(); con.close()
+
+def get_state(tg_id):
+    con = db(); r = con.execute("SELECT mode FROM state WHERE tg_id=?", (int(tg_id),)).fetchone(); con.close()
+    return r["mode"] if r else None
+
+def status_text(user):
+    exp = user_expire(user)
+    left = max(0, (exp - int(time.time())) // 86400)
+    st = "⛔ забанен" if user.get("banned") else ("✅ активна" if user_active(user) else "⏰ истекла")
+    return (f"Подписка: {st}\n"
+            f"Истекает: {fmt_date(exp)} (осталось ≈ {left} дн.)\n"
+            f"Трафик: лимит 15 ГБ*\n"
+            f"Устройств: одна ссылка для всех твоих устройств\n"
+            f"*публичные серверы трафик не измеряют, лимит — как у KROT на экране Happ.")
+
+def howto_text():
+    return ("Как подключить в Happ:\n"
+            "1) Нажми «🚀 Получить подписку» и скопируй ссылку.\n"
+            "2) Открой Happ → Подписки → «+» → Ссылка.\n"
+            "3) Вставь ссылку → Обновить.\n"
+            "4) Выбери профиль: ⚡ Автовыбор — обычно лучший; 💻 При глушилках — при белых списках/глушении мобильного интернета; 🇷🇺 YouTube без рекламы — для YouTube; 🔒 DE — Германия Reality.\n"
+            "Автообновление подписки в Happ уже стоит на 3 часа.")
+
+def handle_admin_text(tg_id, text):
+    mode = get_state(tg_id)
+    if not mode:
+        return False
+    if mode == "broadcast":
+        con = db(); ids = [r["tg_id"] for r in con.execute("SELECT tg_id FROM users").fetchall()]; con.close()
+        ok = 0
+        for uid in ids:
+            if send_msg(uid, f"📣 Сообщение сервиса {SERVICE_NAME}:\n\n{text}"):
+                ok += 1
+        send_msg(tg_id, f"✅ Рассылка отправлена: {ok}/{len(ids)}", admin_menu_kb())
+    elif mode == "add_server":
+        m = re.search(r"vless://[^\s\"'<>`]+", text or "")
+        if not m:
+            send_msg(tg_id, "❌ Не нашёл vless:// ссылку. Пришли ссылку ещё раз или /cancel", admin_menu_kb())
+            return True
+        link = m.group(0).rstrip(",;)\]}")
+        c = parse_vless(link)
+        if not valid(c):
+            send_msg(tg_id, "❌ Ссылка не прошла проверку (нужен VLESS reality/tls без insecure).", admin_menu_kb())
+            return True
+        con = db()
+        con.execute("INSERT OR IGNORE INTO manual_servers(link,created_at) VALUES(?,?)", (link, int(time.time())))
+        con.commit(); con.close()
+        send_msg(tg_id, "✅ Сервер добавлен в профили «Автовыбор» и «При глушилках».", admin_menu_kb())
+    set_state(tg_id, None)
+    return True
+
+def handle_message(msg):
+    chat_id = msg.get("chat", {}).get("id")
+    tg_id = msg.get("from", {}).get("id")
+    text = (msg.get("text") or "").strip()
+    username = msg.get("from", {}).get("username") or ""
+    if chat_id is None or tg_id is None:
+        return
+    if text.startswith("/id"):
+        send_msg(chat_id, f"Твой Telegram ID: {tg_id}\nВпиши его в ADMIN_ID на хостинге, чтобы админка была только твоя.")
+        return
+    if is_admin(tg_id) and handle_admin_text(tg_id, text):
+        return
+    if text.startswith("/start") or text.startswith("/help"):
+        maybe_claim_admin(tg_id)
+        is_new = get_or_create_user(tg_id, username).get("created_at", 0) >= int(time.time()) - 5
+        user = get_or_create_user(tg_id, username)
+        head = f"🔒 {SERVICE_NAME}\n\n"
+        if is_new:
+            head += f"🎁 Бесплатный пробник на {TRIAL_DAYS} дней активирован!\n"
+        if user.get("banned"):
+            head += "⛔ Твоя подписка заблокирована. Напиши поддержке.\n"
+        elif not user_active(user):
+            head += "⏰ Твой пробник истёк. Напиши поддержке, чтобы продлили, или админу в боте.\n"
+        else:
+            head += f"✅ Подписка активна до {fmt_date(user_expire(user))}.\n"
+        head += "\nНажми «🚀 Получить подписку» — Happ сам подтянет серверы."
+        send_msg(chat_id, head, main_menu(tg_id))
+        return
+    if text.startswith("/cancel"):
+        set_state(tg_id, None)
+        send_msg(chat_id, "Отменено.", main_menu(tg_id))
+        return
+    # обычное сообщение -> меню
+    get_or_create_user(tg_id, username)
+    send_msg(chat_id, "Выбери действие кнопками ниже 👇", main_menu(tg_id))
+
+def handle_callback(cb):
+    data = cb.get("data") or ""
+    tg_id = cb.get("from", {}).get("id")
+    chat_id = cb.get("message", {}).get("chat", {}).get("id", tg_id)
+    username = cb.get("from", {}).get("username") or ""
+    cb_id = cb.get("id")
+    if tg_id is None:
+        return
+    user = get_or_create_user(tg_id, username)
+
+    if data.startswith("admin_") or data.startswith("ext") or data.startswith("ban") or data.startswith("unban") or data.startswith("del_"):
+        if not is_admin(tg_id):
+            answer_cb(cb_id, "⛔ Только для админа")
+            return
+
+    if data == "back_menu":
+        answer_cb(cb_id); send_msg(chat_id, "Главное меню 👇", main_menu(tg_id)); return
+
+    if data in ("get_sub", "copy_link"):
+        answer_cb(cb_id)
+        if user.get("banned"):
+            send_msg(chat_id, "⛔ Подписка заблокирована. Напиши поддержке.", main_menu(tg_id)); return
+        if not user_active(user):
+            send_msg(chat_id, f"⏰ Подписка истекла {fmt_date(user_expire(user))}. Пробник — {TRIAL_DAYS} дней. Напиши поддержке для продления.", main_menu(tg_id)); return
+        url = sub_url_for(user)
+        if "ТВОЙ-СЕРВЕР" in url:
+            send_msg(chat_id, "⚠️ Владелец ещё не настроил PUBLIC_BASE_URL на хостинге — ссылка пока неполная. Скажи админу сервиса.", main_menu(tg_id)); return
+        send_msg(chat_id,
+                 f"🔗 Твоя ссылка для Happ (действует до {fmt_date(user_expire(user))}):\n\n{url}\n\n"
+                 "В Happ: Подписки → «+» → Ссылка → вставь → Обновить.\n"
+                 "Ссылка персональная — не публикуй её публично.",
+                 main_menu(tg_id))
+        return
+
+    if data == "qr":
+        answer_cb(cb_id)
+        if not user_active(user):
+            send_msg(chat_id, "⏰ Подписка неактивна — QR недоступен.", main_menu(tg_id)); return
+        url = sub_url_for(user)
+        if segno is None:
+            send_msg(chat_id, f"QR недоступен на сервере (нет segno). Твоя ссылка:\n{url}", main_menu(tg_id)); return
+        try:
+            bio = io.BytesIO()
+            segno.make(url, error="m").save(bio, kind="png", scale=8, border=2)
+            tg_api("sendPhoto", {"chat_id": chat_id, "caption": "Сканируй в Happ: «+» → QR 📱"}, files={"photo": ("qr.png", bio.getvalue(), "image/png")})
+        except Exception as e:
+            send_msg(chat_id, f"Не удалось сделать QR ({e}). Ссылка:\n{url}", main_menu(tg_id))
+        return
+
+    if data == "status":
+        answer_cb(cb_id); send_msg(chat_id, status_text(user), main_menu(tg_id)); return
+    if data == "howto":
+        answer_cb(cb_id); send_msg(chat_id, howto_text(), main_menu(tg_id)); return
+
+    # --- admin ---
+    if data == "admin_menu":
+        answer_cb(cb_id); send_msg(chat_id, "👑 Админка — только ты её видишь.", admin_menu_kb()); return
+    if data == "admin_stats":
+        answer_cb(cb_id)
+        con = db()
+        total = con.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+        rows = con.execute("SELECT * FROM users").fetchall()
+        con.close()
+        active = sum(1 for r in rows if user_active(dict(r)))
+        cache = get_cache()
+        cats = cache.get("cats") or {}
+        upd = fmt_date(cache.get("updated_at")) if cache.get("updated_at") else "ещё не загружались"
+        send_msg(chat_id,
+                 f"📊 {SERVICE_NAME}\nПользователей: {total} (активных: {active})\n"
+                 f"Серверы в профилях: автоподбор {len(cats.get('auto') or [])}, глушилки {len(cats.get('glue') or [])}, YouTube {len(cats.get('youtube') or [])}, DE {len(cats.get('de') or [])}\n"
+                 f"Обновлено: {upd}\nРучных серверов: {len(manual_servers())}",
+                 admin_menu_kb()); return
+    if data == "admin_refresh":
+        answer_cb(cb_id, "Обновляю…")
+        threading.Thread(target=refresh_servers, daemon=True).start()
+        send_msg(chat_id, "🔄 Обновление серверов запущено в фоне (пара минут). Проверь статистику чуть позже.", admin_menu_kb()); return
+    if data == "admin_users":
+        answer_cb(cb_id)
+        con = db(); rows = con.execute("SELECT * FROM users ORDER BY created_at DESC LIMIT 10").fetchall(); con.close()
+        if not rows:
+            send_msg(chat_id, "Пользователей пока нет.", admin_menu_kb()); return
+        lines = ["👥 Последние пользователи:"]
+        btns = []
+        for r in rows:
+            u = dict(r)
+            lines.append(f"• @{u['username'] or '-'} id={u['tg_id']} — до {fmt_date(user_expire(u))}{' ⛔' if u.get('banned') else ''}")
+            btns.append([(f"➕5д {u['tg_id']}", f"ext5_{u['tg_id']}"), (f"➕30д {u['tg_id']}", f"ext30_{u['tg_id']}"),
+                         (("✅ Разбан" if u.get("banned") else "🚫 Бан"), f"{'unban' if u.get('banned') else 'ban'}_{u['tg_id']}")])
+        btns.append([("🏠 Админка", "admin_menu")])
+        send_msg(chat_id, "\n".join(lines) + "\n\nКнопки: продлить на 5/30 дней или бан/разбан.", kb(btns)); return
+    if data.startswith("ext") or data.startswith("ban_") or data.startswith("unban_"):
+        answer_cb(cb_id, "Готово")
+        m = re.match(r"(ext5|ext30|ban|unban)_(\d+)", data)
+        if not m:
+            return
+        act, target = m.group(1), int(m.group(2))
+        con = db()
+        if act in ("ext5", "ext30"):
+            days = 5 if act == "ext5" else 30
+            row = con.execute("SELECT * FROM users WHERE tg_id=?", (target,)).fetchone()
+            if row:
+                base = max(user_expire(dict(row)), int(time.time()))
+                con.execute("UPDATE users SET extend_until=?, banned=0 WHERE tg_id=?", (base + days * 86400, target))
+        elif act == "ban":
+            con.execute("UPDATE users SET banned=1 WHERE tg_id=?", (target,))
+        else:
+            con.execute("UPDATE users SET banned=0 WHERE tg_id=?", (target,))
+        con.commit(); con.close()
+        send_msg(chat_id, f"✅ Действие {act} выполнено для {target}", admin_menu_kb())
+        send_msg(target, "🔔 Твоя подписка обновлена админом. Нажми «🚀 Получить подписку» в боте.", main_menu(target))
+        return
+    if data == "admin_add":
+        answer_cb(cb_id); set_state(tg_id, "add_server")
+        send_msg(chat_id, "➕ Пришли vless:// ссылку серверa одним сообщением. Он добавится в «Автовыбор» и «При глушилках». Отмена: /cancel", admin_menu_kb()); return
+    if data == "admin_servers":
+        answer_cb(cb_id)
+        man = manual_servers()
+        if not man:
+            send_msg(chat_id, "Ручных серверов нет — сейчас работают только публичные списки.", admin_menu_kb()); return
+        con = db(); rows = con.execute("SELECT id,link FROM manual_servers ORDER BY id").fetchall(); con.close()
+        btns = [[(f"🗑 Удалить #{r['id']}", f"del_{r['id']}")] for r in rows]
+        btns.append([("🏠 Админка", "admin_menu")])
+        lines = "\n".join(f"#{r['id']}: {r['link'][:70]}…" for r in rows)
+        send_msg(chat_id, lines, kb(btns)); return
+    if data.startswith("del_"):
+        answer_cb(cb_id, "Удалено")
+        try:
+            sid = int(data.split("_", 1)[1])
+            con = db(); con.execute("DELETE FROM manual_servers WHERE id=?", (sid,)); con.commit(); con.close()
+        except Exception:
+            pass
+        send_msg(chat_id, "✅ Сервер удалён.", admin_menu_kb()); return
+    if data == "admin_broadcast":
+        answer_cb(cb_id); set_state(tg_id, "broadcast")
+        send_msg(chat_id, "📣 Пришли одним сообщением текст рассылки всем пользователям. Отмена: /cancel", admin_menu_kb()); return
+
+    answer_cb(cb_id)
+    send_msg(chat_id, "Выбери действие кнопками ниже 👇", main_menu(tg_id))
+
+def telegram_loop():
+    offset = 0
+    print("[tg] polling started", flush=True)
+    while True:
+        try:
+            r = tg_api("getUpdates", {"offset": offset, "timeout": 30, "allowed_updates": ["message", "callback_query"]})
+            if not r:
+                time.sleep(3); continue
+            for upd in r.get("result") or []:
+                try:
+                    offset = max(offset, int(upd.get("update_id", 0)) + 1)
+                    if "message" in upd:
+                        handle_message(upd["message"])
+                    elif "callback_query" in upd:
+                        handle_callback(upd["callback_query"])
+                except Exception as e:
+                    print(f"[tg] update error: {e}", flush=True)
+        except Exception as e:
+            print(f"[tg] loop error: {e}", flush=True)
+            time.sleep(5)
+
+def main():
+    init_db()
+    bootstrap_needed = not ADMIN_ID and not kv_get("admin_id")
+    start_http()
+    if DISABLE_TELEGRAM or not BOT_TOKEN:
+        print(f"[app] Telegram отключён (DISABLE_TELEGRAM={DISABLE_TELEGRAM}, токен задан: {bool(BOT_TOKEN)}). Работает только сервер подписки.", flush=True)
+    else:
+        threading.Thread(target=telegram_loop, daemon=True).start()
+    threading.Thread(target=refresh_loop, daemon=True).start()
+    if bootstrap_needed:
+        print("[app] Подсказка: нажми /start владельцем бота первым — станешь админом. Затем зафиксируй ADMIN_ID в env.", flush=True)
+    print(f"[app] {SERVICE_NAME} запущен. Публичный URL: {PUBLIC_BASE_URL or 'не задан (поставь PUBLIC_BASE_URL)'}", flush=True)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+
+if __name__ == "__main__":
+    main()
