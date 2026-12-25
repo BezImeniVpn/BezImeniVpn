@@ -24,8 +24,10 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import threading
+import concurrent.futures
 import time
 import urllib.parse as up
 import urllib.request
@@ -52,12 +54,30 @@ DISABLE_TELEGRAM = os.environ.get("DISABLE_TELEGRAM", "") == "1"
 TRIAL_DAYS = int(os.environ.get("TRIAL_DAYS", "5") or 5)
 TRAFFIC_LIMIT_BYTES = 15 * 1024 * 1024 * 1024  # 15 GB как у KROT
 
+_SUB = "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/"
 SOURCE_URLS = {
-    "main": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/vless.txt",
-    "mobile": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/mobile.txt",
-    "DE": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/by-country/DE.txt",
-    "NL": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/by-country/NL.txt",
-    "FI": "https://cdn.jsdelivr.net/gh/indelingDanil/MyAppVPN-subs@output/by-country/FI.txt",
+    "main": _SUB + "vless.txt",
+    "reality": _SUB + "reality.txt",
+    "mobile": _SUB + "mobile.txt",
+    "DE": _SUB + "by-country/DE.txt",
+    "NL": _SUB + "by-country/NL.txt",
+    "FI": _SUB + "by-country/FI.txt",
+    "PL": _SUB + "by-country/PL.txt",
+    "FR": _SUB + "by-country/FR.txt",
+    "GB": _SUB + "by-country/GB.txt",
+    "SE": _SUB + "by-country/SE.txt",
+    "EE": _SUB + "by-country/EE.txt",
+    "LV": _SUB + "by-country/LV.txt",
+    "LT": _SUB + "by-country/LT.txt",
+    "US": _SUB + "by-country/US.txt",
+    # Списки, которые тестируются ВНУТРИ России каждые 2-4 часа (igareck):
+    "igblack": "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
+    "igblackmob": "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
+    "igwhite": "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+    "igwhitecidr": "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt",
+    # RU-SNI фронты и bypass-подборки:
+    "kort": "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni/vless.txt",
+    "bypass": "https://raw.githubusercontent.com/whoahaow/rjsxrd/main/githubmirror/bypass/bypass-all.txt",
 }
 
 GROUPS = [
@@ -83,7 +103,9 @@ def init_db():
             created_at INTEGER NOT NULL,
             trial_end INTEGER NOT NULL,
             extend_until INTEGER DEFAULT 0,
-            banned INTEGER DEFAULT 0
+            banned INTEGER DEFAULT 0,
+            traffic_limit_mb INTEGER DEFAULT 15360,
+            used_mb REAL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS manual_servers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -99,6 +121,12 @@ def init_db():
             value TEXT
         );
     """)
+    # миграция для уже созданной базы: колонки трафика
+    cols = [r["name"] for r in con.execute("PRAGMA table_info(users)").fetchall()]
+    if "traffic_limit_mb" not in cols:
+        con.execute("ALTER TABLE users ADD COLUMN traffic_limit_mb INTEGER DEFAULT 15360")
+    if "used_mb" not in cols:
+        con.execute("ALTER TABLE users ADD COLUMN used_mb REAL DEFAULT 0")
     con.commit(); con.close()
 
 def kv_get(key, default=None):
@@ -300,8 +328,28 @@ def take_mixed(pool, n):
     add(pool, n)
     return out[:n]
 
+def _tcp_ok(c, cache):
+    key = (c["host"], c["port"])
+    if key in cache:
+        return cache[key]
+    ok = False
+    try:
+        s = socket.create_connection((c["host"], c["port"]), timeout=2.5)
+        s.close(); ok = True
+    except Exception:
+        ok = False
+    cache[key] = ok
+    return ok
+
+def _tcp_filter(lst, cache):
+    if not lst:
+        return lst
+    with concurrent.futures.ThreadPoolExecutor(max_workers=60) as ex:
+        oks = list(ex.map(lambda c: _tcp_ok(c, cache), lst))
+    return [c for c, ok in zip(lst, oks) if ok]
+
 def refresh_servers():
-    """Скачать публичные списки и разложить по группам как на фото KROT."""
+    """Скачать публичные списки, отфильтровать TCP-мёртвые, разложить по группам как на фото KROT."""
     data = {}
     raw_counts = {}
     for key, url in SOURCE_URLS.items():
@@ -311,38 +359,61 @@ def refresh_servers():
             print(f"[sources] {key} fetch failed: {e}", flush=True)
             lst = []
         data[key] = lst; raw_counts[key] = len(lst)
-    main_sorted = sorted(data.get("main", []), key=pref)
-    # Автовыбор: микс reality/tcp + xhttp/ws/tls
-    auto = take_mixed(data.get("main", []) + data.get("DE", []) + data.get("NL", []), 36)
-    # При глушилках: мобильный (белые списки) список + xhttp/ws/tls из основного
+    # TCP-фильтр (кроме RU-протестированных списков: их уже проверили в России,
+    # наш EU-TCP может ошибочно отрезать то, что работает только через RU-сети/SNI)
+    NO_TCP = {"mobile", "igblack", "igblackmob", "igwhite", "igwhitecidr"}
+    tcp_cache = {}
+    alive = {}
+    for key, lst in data.items():
+        alive[key] = lst if key in NO_TCP else _tcp_filter(lst, tcp_cache)
+    print("[sources] tcp alive:", {k: len(v) for k, v in alive.items()}, flush=True)
+    all_pool = []
+    for key in ["igblack", "main", "reality", "bypass", "kort", "DE", "NL", "FI", "PL", "FR", "GB", "SE", "EE", "LV", "LT", "US"]:
+        all_pool += alive.get(key, [])
+    # Автовыбор: большой микс reality/tcp + xhttp/ws + tls
+    auto = take_mixed(all_pool, 72)
+    # При глушилках: ПРИОРИТЕТ — списки, протестированные внутри RU.
+    # Порядок важен: сначала белые списки, потом мобильные, потом RU-SNI фронты kort.
     glue_seen = set(); glue = []
-    for c in data.get("mobile", []):
+    def glue_add(c):
         k = dedup_key(c)
         if k not in glue_seen:
             glue_seen.add(k); glue.append(c)
-    for c in sorted(data.get("main", []), key=pref):
-        if len(glue) >= 40:
+    for key in ["igwhite", "igwhitecidr", "mobile"]:
+        for c in alive.get(key, []):
+            glue_add(c)
+    # RU-SNI фронты kort — гарантированно часть лимита (под белые списки)
+    for c in sorted(alive.get("kort", []), key=pref):
+        if len(glue) >= 65:
+            break
+        glue_add(c)
+    for c in alive.get("igblackmob", []):
+        if len(glue) >= 80:
+            break
+        glue_add(c)
+    for c in sorted(all_pool, key=pref):
+        if len(glue) >= 80:
             break
         if c["transport"] in ("xhttp", "ws") or c["security"] == "tls":
-            k = dedup_key(c)
-            if k not in glue_seen:
-                glue_seen.add(k); glue.append(c)
-    # YouTube без рекламы: ближайшие страны NL/DE/FI
-    yt_pool = data.get("NL", []) + data.get("DE", []) + data.get("FI", [])
-    youtube = take_mixed(yt_pool, 24)
+            glue_add(c)
+    # YouTube без рекламы: ближайшие страны NL/DE/FI/PL (+ RU-протестированные оттуда же)
+    yt_pool = (alive.get("NL", []) + alive.get("DE", []) + alive.get("FI", []) + alive.get("PL", [])
+               + [c for c in alive.get("igblack", []) if country_of(c) in ("NL", "DE", "FI", "PL")])
+    youtube = take_mixed(yt_pool, 60) if len(yt_pool) >= 10 else take_mixed(all_pool, 60)
     # DE усиленная защита: Германия, только Reality+TCP
-    de_pool = [c for c in data.get("DE", []) if c["security"] == "reality" and c["transport"] == "tcp"]
+    de_pool = ([c for c in alive.get("DE", []) if c["security"] == "reality" and c["transport"] == "tcp"]
+               + [c for c in alive.get("igblack", []) if c["security"] == "reality" and c["transport"] == "tcp" and country_of(c) == "DE"])
     if len(de_pool) < 5:
-        de_pool += [c for c in main_sorted if country_of(c) == "DE" and c["security"] == "reality" and c["transport"] == "tcp"]
+        de_pool += [c for c in all_pool if country_of(c) == "DE" and c["security"] == "reality" and c["transport"] == "tcp"]
     de_seen, de = set(), []
     for c in sorted(de_pool, key=pref):
         k = dedup_key(c)
         if k not in de_seen:
             de_seen.add(k); de.append(c)
-        if len(de) >= 12:
+        if len(de) >= 36:
             break
     cache = {"updated_at": int(time.time()), "counts": raw_counts,
-             "cats": {"auto": auto, "glue": glue[:40], "youtube": youtube, "de": de}}
+             "cats": {"auto": auto, "glue": glue[:80], "youtube": youtube, "de": de}}
     kv_set("servers_cache", json.dumps(cache))
     print(f"[sources] refreshed: {raw_counts} -> auto={len(auto)} glue={len(glue)} youtube={len(youtube)} de={len(de)}", flush=True)
     return cache
@@ -464,10 +535,13 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=refresh_servers, daemon=True).start()
             profiles = generate_profiles()
             body = json.dumps(profiles, ensure_ascii=False)
+            _limit_mb = user.get("traffic_limit_mb")
+            _total = 0 if (_limit_mb is not None and int(_limit_mb) == 0) else int((_limit_mb if _limit_mb is not None else 15360)) * 1024 * 1024
+            _down = int(float(user.get("used_mb") or 0) * 1024 * 1024)
             headers = {
                 "profile-title": SERVICE_NAME,
                 "profile-update-interval": "3",
-                "subscription-userinfo": f"upload=0; download=0; total={TRAFFIC_LIMIT_BYTES}; expire={user_expire(user)}",
+                "subscription-userinfo": f"upload=0; download={_down}; total={_total}; expire={user_expire(user)}",
             }
             if SUPPORT_USERNAME:
                 headers["support-url"] = f"https://t.me/{SUPPORT_USERNAME}"
@@ -545,12 +619,25 @@ def main_menu(tg_id):
 
 def admin_menu_kb():
     return kb([
-        [("📊 Статистика", "admin_stats"), ("🔄 Обновить серверы", "admin_refresh")],
-        [("👥 Пользователи", "admin_users"), ("➕ Добавить сервер", "admin_add")],
-        [("🖥 Серверы вручную", "admin_servers")],
+        [("👤 Мой аккаунт (ГБ и время)", "admin_me"), ("📊 Статистика", "admin_stats")],
+        [("🔄 Обновить серверы", "admin_refresh"), ("👥 Пользователи", "admin_users")],
+        [("➕ Добавить сервер", "admin_add"), ("🖥 Серверы вручную", "admin_servers")],
         [("📣 Рассылка всем", "admin_broadcast")],
         [("🏠 Меню юзера", "back_menu")],
     ])
+
+def fmt_gb(mb):
+    try:
+        mb = float(mb or 0)
+    except Exception:
+        mb = 0
+    return f"{mb/1024:g} ГБ"
+
+def traffic_text(user):
+    lim = user.get("traffic_limit_mb")
+    used = float(user.get("used_mb") or 0)
+    lim_s = "без лимита ∞" if (lim is not None and int(lim) == 0) else fmt_gb(lim if lim is not None else 15360)
+    return f"Трафик: использовано ~{used/1024:g} ГБ из {lim_s}"
 
 def set_state(tg_id, mode):
     con = db()
@@ -570,9 +657,9 @@ def status_text(user):
     st = "⛔ забанен" if user.get("banned") else ("✅ активна" if user_active(user) else "⏰ истекла")
     return (f"Подписка: {st}\n"
             f"Истекает: {fmt_date(exp)} (осталось ≈ {left} дн.)\n"
-            f"Трафик: лимит 15 ГБ*\n"
+            f"{traffic_text(user)}*\n"
             f"Устройств: одна ссылка для всех твоих устройств\n"
-            f"*публичные серверы трафик не измеряют, лимит — как у KROT на экране Happ.")
+            f"*публичные серверы трафик сами не измеряют: лимит и «использовано» ставит админ вручную.")
 
 def howto_text():
     return ("Как подключить в Happ:\n"
@@ -586,7 +673,20 @@ def handle_admin_text(tg_id, text):
     mode = get_state(tg_id)
     if not mode:
         return False
-    if mode == "broadcast":
+    if mode.startswith("setused_"):
+        try:
+            target = int(mode.split("_", 1)[1])
+            val = float((text or "").strip().replace(",", "."))
+            if not (0 <= val <= 100000):
+                raise ValueError
+        except Exception:
+            send_msg(tg_id, "❌ Напиши число ГБ, например: 2.5 — или /cancel", admin_menu_kb())
+            return True
+        con = db()
+        con.execute("UPDATE users SET used_mb=? WHERE tg_id=?", (val * 1024, target))
+        con.commit(); con.close()
+        send_msg(tg_id, f"✅ Пользователю {target} установлено использовано: {val:g} ГБ", admin_menu_kb())
+    elif mode == "broadcast":
         con = db(); ids = [r["tg_id"] for r in con.execute("SELECT tg_id FROM users").fetchall()]; con.close()
         ok = 0
         for uid in ids:
@@ -656,7 +756,7 @@ def handle_callback(cb):
         return
     user = get_or_create_user(tg_id, username)
 
-    if data.startswith("admin_") or data.startswith("ext") or data.startswith("ban") or data.startswith("unban") or data.startswith("del_"):
+    if data.startswith("admin_") or data.startswith("ext") or data.startswith("ban") or data.startswith("unban") or data.startswith("del_") or data.startswith("gb"):
         if not is_admin(tg_id):
             answer_cb(cb_id, "⛔ Только для админа")
             return
@@ -703,6 +803,73 @@ def handle_callback(cb):
     # --- admin ---
     if data == "admin_menu":
         answer_cb(cb_id); send_msg(chat_id, "👑 Админка — только ты её видишь.", admin_menu_kb()); return
+    if data == "admin_me":
+        answer_cb(cb_id)
+        me_kb = kb([
+            [("➕5 дней себе", f"ext5_{tg_id}"), ("➕30 дней себе", f"ext30_{tg_id}")],
+            [("🎁 +5 ГБ себе", f"gb5_{tg_id}"), ("🎁 +15 ГБ себе", f"gb15_{tg_id}")],
+            [("🎁 +30 ГБ себе", f"gb30_{tg_id}"), ("🎁 ГБ без лимита ∞", f"gb0_{tg_id}")],
+            [("🏠 Админка", "admin_menu")],
+        ])
+        send_msg(chat_id, "👤 Ты — админ, но и пользователь:\n\n" + status_text(user) + "\n\nКнопками ниже добавляй себе время и гигабайты.", me_kb); return
+    if data.startswith("gbmenu_"):
+        answer_cb(cb_id)
+        m = re.match(r"gbmenu_(\d+)", data)
+        if not m:
+            return
+        target = int(m.group(1))
+        con = db(); row = con.execute("SELECT * FROM users WHERE tg_id=?", (target,)).fetchone(); con.close()
+        if not row:
+            send_msg(chat_id, "Пользователь не найден.", admin_menu_kb()); return
+        u = dict(row)
+        gb_kb = kb([
+            [("➕5 дней", f"ext5_{target}"), ("➕30 дней", f"ext30_{target}")],
+            [("🎁 +5 ГБ", f"gb5_{target}"), ("🎁 +15 ГБ", f"gb15_{target}")],
+            [("🎁 +30 ГБ", f"gb30_{target}"), ("🎁 Без лимита ∞", f"gb0_{target}")],
+            [("✏️ Установить «использовано»", f"gbset_{target}"), ("♻️ Сброс использованного", f"gbreset_{target}")],
+            [("👥 Пользователи", "admin_users")],
+        ])
+        send_msg(chat_id,
+                 f"👤 @{u['username'] or '-'} (id={u['tg_id']})\n"
+                 f"Истекает: {fmt_date(user_expire(u))}\n{traffic_text(u)}\n\n"
+                 "Что дать этому человеку?", gb_kb); return
+    if data.startswith("gb") and not data.startswith("gbmenu"):
+        m = re.match(r"gb(5|15|30|0|reset|set)_(\d+)", data)
+        if not m:
+            answer_cb(cb_id); return
+        act, target = m.group(1), int(m.group(2))
+        if act == "set":
+            answer_cb(cb_id, "Пришли число ГБ")
+            set_state(tg_id, f"setused_{target}")
+            send_msg(chat_id,
+                     f"✏️ Сколько ГБ «использовано» у пользователя {target}? Пришли одним сообщением число, например: 2.5\nОтмена: /cancel",
+                     kb([[("↩️ К пользователю", f"gbmenu_{target}")]]))
+            return
+        answer_cb(cb_id, "Готово")
+        con = db(); row = con.execute("SELECT * FROM users WHERE tg_id=?", (target,)).fetchone()
+        if row:
+            u = dict(row)
+            if act == "reset":
+                con.execute("UPDATE users SET used_mb=0 WHERE tg_id=?", (target,))
+            elif act == "0":
+                con.execute("UPDATE users SET traffic_limit_mb=0 WHERE tg_id=?", (target,))
+            else:
+                add_mb = int(act) * 1024
+                cur = u.get("traffic_limit_mb")
+                if cur is not None and int(cur) == 0:
+                    pass  # уже без лимита
+                else:
+                    con.execute("UPDATE users SET traffic_limit_mb=? WHERE tg_id=?",
+                                (int(cur if cur is not None else 15360) + add_mb, target))
+            con.commit()
+            row = con.execute("SELECT * FROM users WHERE tg_id=?", (target,)).fetchone()
+        con.close()
+        if row:
+            send_msg(chat_id, f"✅ Готово. Теперь у {target}:\n{traffic_text(dict(row))}\nИстекает: {fmt_date(user_expire(dict(row)))}",
+                     kb([[("↩️ К пользователю", f"gbmenu_{target}")]]))
+            if target != tg_id:
+                send_msg(target, f"🔔 Админ обновил твой трафик/время: {traffic_text(dict(row))}, до {fmt_date(user_expire(dict(row)))}", main_menu(target))
+        return
     if data == "admin_stats":
         answer_cb(cb_id)
         con = db()
@@ -731,11 +898,12 @@ def handle_callback(cb):
         btns = []
         for r in rows:
             u = dict(r)
-            lines.append(f"• @{u['username'] or '-'} id={u['tg_id']} — до {fmt_date(user_expire(u))}{' ⛔' if u.get('banned') else ''}")
-            btns.append([(f"➕5д {u['tg_id']}", f"ext5_{u['tg_id']}"), (f"➕30д {u['tg_id']}", f"ext30_{u['tg_id']}"),
+            lines.append(f"• @{u['username'] or '-'} id={u['tg_id']} — до {fmt_date(user_expire(u))}, {traffic_text(u)}{' ⛔' if u.get('banned') else ''}")
+            btns.append([("➕5 дней", f"ext5_{u['tg_id']}"), ("➕30 дней", f"ext30_{u['tg_id']}")])
+            btns.append([("🎁 ГБ / время", f"gbmenu_{u['tg_id']}"),
                          (("✅ Разбан" if u.get("banned") else "🚫 Бан"), f"{'unban' if u.get('banned') else 'ban'}_{u['tg_id']}")])
         btns.append([("🏠 Админка", "admin_menu")])
-        send_msg(chat_id, "\n".join(lines) + "\n\nКнопки: продлить на 5/30 дней или бан/разбан.", kb(btns)); return
+        send_msg(chat_id, "\n".join(lines) + "\n\nКнопки под каждым: продлить дни или 🎁 ГБ/время (добавить гигабайты, безлимит, установить «использовано»).", kb(btns)); return
     if data.startswith("ext") or data.startswith("ban_") or data.startswith("unban_"):
         answer_cb(cb_id, "Готово")
         m = re.match(r"(ext5|ext30|ban|unban)_(\d+)", data)
