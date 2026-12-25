@@ -78,13 +78,15 @@ SOURCE_URLS = {
     # RU-SNI фронты и bypass-подборки:
     "kort": "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni/vless.txt",
     "bypass": "https://raw.githubusercontent.com/whoahaow/rjsxrd/main/githubmirror/bypass/bypass-all.txt",
+    "au1rxx": "https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt",
 }
+KASNYSYS_URL = "https://kasnysys.github.io/vps.github.io/vless.json"
 
 GROUPS = [
-    ("⚡ Автовыбор", "auto"),
-    ("💻 При глушилках", "glue"),
-    ("🇷🇺 YouTube без рекламы", "youtube"),
-    ("🔒 DE Германия · усиленная защита", "de"),
+    ("⚡ BZI Автоподбор", "auto"),
+    ("🛡 BZI Антиглушилка", "glue"),
+    ("▶️ BZI YouTube без рекламы", "youtube"),
+    ("🔒 BZI Германия Про", "de"),
 ]
 
 # ----------------------------- db -----------------------------
@@ -301,13 +303,100 @@ def fetch_text(url, timeout=25, cap=3_000_000):
 
 def parse_links(text):
     out, seen = [], set()
-    for m in re.finditer(r"vless://[^\s\"'<>`]+", text or ""):
-        link = m.group(0).rstrip(",;)\]}")
-        c = parse_vless(link)
-        if valid(c):
-            k = dedup_key(c)
-            if k not in seen:
-                seen.add(k); out.append(c)
+    def collect(src):
+        for m in re.finditer(r"vless://[^\s\"'<>`]+", src or ""):
+            link = m.group(0).rstrip(",;)\]}")
+            c = parse_vless(link)
+            if valid(c):
+                k = dedup_key(c)
+                if k not in seen:
+                    seen.add(k); out.append(c)
+    collect(text)
+    if not out:
+        # base64-подписка одной строкой (Au1rxx и т.п.)
+        cleaned = "".join(l.strip() for l in (text or "").splitlines() if l.strip() and not l.strip().startswith("#"))
+        cleaned = re.sub(r"[^A-Za-z0-9+/=]", "", cleaned)
+        if len(cleaned) > 100:
+            try:
+                collect(base64.b64decode(cleaned).decode("utf-8", errors="ignore"))
+            except Exception:
+                pass
+    return out
+
+_KASNYSYS_COUNTRY = {
+    "Нидерланды": "NL", "Германия": "DE", "Финляндия": "FI", "Польша": "PL", "Франция": "FR",
+    "Великобритания": "GB", "Британия": "GB", "Швеция": "SE", "Эстония": "EE", "Латвия": "LV",
+    "Литва": "LT", "США": "US", "Япония": "JP", "Сингапур": "SG", "Чехия": "CZ", "Австрия": "AT",
+    "Швейцария": "CH", "Бельгия": "BE", "Испания": "ES", "Италия": "IT", "Дания": "DK", "Норвегия": "NO",
+    "Канада": "CA", "Турция": "TR", "Казахстан": "KZ", "Люксембург": "LU", "Гонконг": "HK",
+}
+
+def _kasnysys_country(remarks):
+    letters = [ch for ch in (remarks or "") if 127462 <= ord(ch) <= 127487]
+    if len(letters) >= 2:
+        return "".join(chr(ord(ch) - 127462 + 65) for ch in letters[:2])
+    for name, cc in _KASNYSYS_COUNTRY.items():
+        if name in (remarks or ""):
+            return cc
+    return "XX"
+
+def parse_kasnysys_profiles(js_text):
+    """kasnysys отдаёт готовые Happ-профили. Конвертируем их outbound обратно в кандидаты."""
+    out, seen = [], set()
+    try:
+        arr = json.loads(js_text)
+    except Exception:
+        return out
+    for prof in arr if isinstance(arr, list) else []:
+        cc = _kasnysys_country(prof.get("remarks") or "")
+        for o in prof.get("outbounds") or []:
+            if o.get("protocol") != "vless":
+                continue
+            s = o.get("settings") or {}
+            ss = o.get("streamSettings") or {}
+            if not s.get("address") or not s.get("id"):
+                continue
+            sec = ss.get("security") or "none"
+            net = ss.get("network") or "tcp"
+            if net == "raw":
+                net = "tcp"
+            q = {"encryption": "none", "type": net, "security": sec}
+            if s.get("flow"):
+                q["flow"] = s["flow"]
+            rs = ss.get("realitySettings") or {}
+            if rs:
+                q["sni"] = rs.get("serverName") or ""
+                q["fp"] = rs.get("fingerprint") or "chrome"
+                q["pbk"] = rs.get("publicKey") or ""
+                if rs.get("shortId"):
+                    q["sid"] = rs["shortId"]
+            ts = ss.get("tlsSettings") or {}
+            if ts:
+                q["sni"] = ts.get("serverName") or ""
+                q["fp"] = ts.get("fingerprint") or "chrome"
+            ws = ss.get("wsSettings") or {}
+            if ws:
+                q["path"] = ws.get("path") or "/"
+                hdrs = ws.get("headers") or {}
+                if hdrs.get("Host"):
+                    q["host"] = hdrs["Host"]
+            xs = ss.get("xhttpSettings") or {}
+            if xs:
+                q["path"] = xs.get("path") or "/"
+                if xs.get("host"):
+                    q["host"] = xs["host"]
+                if xs.get("mode"):
+                    q["mode"] = xs["mode"]
+            gs = ss.get("grpcSettings") or {}
+            if gs:
+                q["serviceName"] = gs.get("serviceName") or ""
+            link = f"vless://{s['id']}@{s['address']}:{s.get('port') or 443}?" + up.urlencode(q) + "#" + up.quote(f"{cc} kasnysys")
+            c = parse_vless(link)
+            if valid(c):
+                c["orig_name"] = f"{cc} kasnysys"
+                k = dedup_key(c)
+                if k not in seen:
+                    seen.add(k); out.append(c)
     return out
 
 def take_mixed(pool, n):
@@ -359,6 +448,12 @@ def refresh_servers():
             print(f"[sources] {key} fetch failed: {e}", flush=True)
             lst = []
         data[key] = lst; raw_counts[key] = len(lst)
+    try:
+        data["kasnysys"] = parse_kasnysys_profiles(fetch_text(KASNYSYS_URL))
+    except Exception as e:
+        print(f"[sources] kasnysys fetch failed: {e}", flush=True)
+        data["kasnysys"] = []
+    raw_counts["kasnysys"] = len(data["kasnysys"])
     # TCP-фильтр (кроме RU-протестированных списков: их уже проверили в России,
     # наш EU-TCP может ошибочно отрезать то, что работает только через RU-сети/SNI)
     NO_TCP = {"mobile", "igblack", "igblackmob", "igwhite", "igwhitecidr"}
@@ -368,7 +463,7 @@ def refresh_servers():
         alive[key] = lst if key in NO_TCP else _tcp_filter(lst, tcp_cache)
     print("[sources] tcp alive:", {k: len(v) for k, v in alive.items()}, flush=True)
     all_pool = []
-    for key in ["igblack", "main", "reality", "bypass", "kort", "DE", "NL", "FI", "PL", "FR", "GB", "SE", "EE", "LV", "LT", "US"]:
+    for key in ["igblack", "main", "reality", "bypass", "kort", "au1rxx", "kasnysys", "DE", "NL", "FI", "PL", "FR", "GB", "SE", "EE", "LV", "LT", "US"]:
         all_pool += alive.get(key, [])
     # Автовыбор: большой микс reality/tcp + xhttp/ws + tls
     auto = take_mixed(all_pool, 72)
@@ -384,25 +479,27 @@ def refresh_servers():
             glue_add(c)
     # RU-SNI фронты kort — гарантированно часть лимита (под белые списки)
     for c in sorted(alive.get("kort", []), key=pref):
-        if len(glue) >= 65:
+        if len(glue) >= 75:
             break
         glue_add(c)
     for c in alive.get("igblackmob", []):
-        if len(glue) >= 80:
+        if len(glue) >= 90:
             break
         glue_add(c)
     for c in sorted(all_pool, key=pref):
-        if len(glue) >= 80:
+        if len(glue) >= 90:
             break
         if c["transport"] in ("xhttp", "ws") or c["security"] == "tls":
             glue_add(c)
     # YouTube без рекламы: ближайшие страны NL/DE/FI/PL (+ RU-протестированные оттуда же)
     yt_pool = (alive.get("NL", []) + alive.get("DE", []) + alive.get("FI", []) + alive.get("PL", [])
-               + [c for c in alive.get("igblack", []) if country_of(c) in ("NL", "DE", "FI", "PL")])
+               + [c for c in alive.get("igblack", []) if country_of(c) in ("NL", "DE", "FI", "PL")]
+               + [c for c in alive.get("kasnysys", []) if country_of(c) in ("NL", "DE", "FI", "PL")])
     youtube = take_mixed(yt_pool, 60) if len(yt_pool) >= 10 else take_mixed(all_pool, 60)
     # DE усиленная защита: Германия, только Reality+TCP
     de_pool = ([c for c in alive.get("DE", []) if c["security"] == "reality" and c["transport"] == "tcp"]
-               + [c for c in alive.get("igblack", []) if c["security"] == "reality" and c["transport"] == "tcp" and country_of(c) == "DE"])
+               + [c for c in alive.get("igblack", []) if c["security"] == "reality" and c["transport"] == "tcp" and country_of(c) == "DE"]
+               + [c for c in alive.get("kasnysys", []) if c["security"] == "reality" and c["transport"] == "tcp" and country_of(c) == "DE"])
     if len(de_pool) < 5:
         de_pool += [c for c in all_pool if country_of(c) == "DE" and c["security"] == "reality" and c["transport"] == "tcp"]
     de_seen, de = set(), []
@@ -413,7 +510,7 @@ def refresh_servers():
         if len(de) >= 36:
             break
     cache = {"updated_at": int(time.time()), "counts": raw_counts,
-             "cats": {"auto": auto, "glue": glue[:80], "youtube": youtube, "de": de}}
+             "cats": {"auto": auto, "glue": glue[:90], "youtube": youtube, "de": de}}
     kv_set("servers_cache", json.dumps(cache))
     print(f"[sources] refreshed: {raw_counts} -> auto={len(auto)} glue={len(glue)} youtube={len(youtube)} de={len(de)}", flush=True)
     return cache
@@ -558,7 +655,7 @@ class Handler(BaseHTTPRequestHandler):
 <ol><li>Открой бота и нажми <b>«🚀 Получить подписку»</b> — новичкам даётся бесплатный пробник на {TRIAL_DAYS} дней.</li>
 <li>Скопируй ссылку-подписку из бота.</li>
 <li>В Happ: <b>Подписки → «+» → Ссылка</b> — вставь ссылку и обнови.</li></ol>
-<p>Внутри: ⚡ Автовыбор · 💻 При глушилках · 🇷🇺 YouTube без рекламы · 🔒 DE усиленная защита.</p>
+<p>Внутри: ⚡ BZI Автоподбор · 🛡 BZI Антиглушилка · ▶️ BZI YouTube без рекламы · 🔒 BZI Германия Про.</p>
 </div></body></html>"""
         self._send(200, page, "text/html; charset=utf-8")
 
@@ -666,7 +763,7 @@ def howto_text():
             "1) Нажми «🚀 Получить подписку» и скопируй ссылку.\n"
             "2) Открой Happ → Подписки → «+» → Ссылка.\n"
             "3) Вставь ссылку → Обновить.\n"
-            "4) Выбери профиль: ⚡ Автовыбор — обычно лучший; 💻 При глушилках — при белых списках/глушении мобильного интернета; 🇷🇺 YouTube без рекламы — для YouTube; 🔒 DE — Германия Reality.\n"
+            "4) Выбери профиль: ⚡ BZI Автоподбор — обычно лучший; 🛡 BZI Антиглушилка — при белых списках/глушении мобильного интернета; ▶️ BZI YouTube без рекламы — для YouTube; 🔒 BZI Германия Про — Германия Reality.\n"
             "Автообновление подписки в Happ уже стоит на 3 часа.")
 
 def handle_admin_text(tg_id, text):
@@ -706,7 +803,7 @@ def handle_admin_text(tg_id, text):
         con = db()
         con.execute("INSERT OR IGNORE INTO manual_servers(link,created_at) VALUES(?,?)", (link, int(time.time())))
         con.commit(); con.close()
-        send_msg(tg_id, "✅ Сервер добавлен в профили «Автовыбор» и «При глушилках».", admin_menu_kb())
+        send_msg(tg_id, "✅ Сервер добавлен в профили «BZI Автоподбор» и «BZI Антиглушилка».", admin_menu_kb())
     set_state(tg_id, None)
     return True
 
@@ -927,7 +1024,7 @@ def handle_callback(cb):
         return
     if data == "admin_add":
         answer_cb(cb_id); set_state(tg_id, "add_server")
-        send_msg(chat_id, "➕ Пришли vless:// ссылку серверa одним сообщением. Он добавится в «Автовыбор» и «При глушилках». Отмена: /cancel", admin_menu_kb()); return
+        send_msg(chat_id, "➕ Пришли vless:// ссылку серверa одним сообщением. Он добавится в «BZI Автоподбор» и «BZI Антиглушилка». Отмена: /cancel", admin_menu_kb()); return
     if data == "admin_servers":
         answer_cb(cb_id)
         man = manual_servers()
