@@ -8,7 +8,7 @@ MY VPN — Telegram-бот подписки в стиле KROT VPN (для Happ)
 
 Переменные окружения (см. .env.example):
   BOT_TOKEN          токен бота от @BotFather
-  ADMIN_ID           твой numeric Telegram ID (необязательно: первым /start станет админ)
+  ADMIN_USERNAME     юзернейм админа без @ (по умолчанию Dur0vEbanatik — админка только у него)
   SERVICE_NAME       название подписки в Happ, например "KROT VPN"
   SUPPORT_USERNAME   юзернейм поддержки без @ (для кнопки и заголовка support-url)
   PUBLIC_BASE_URL    публичный URL сервиса, например https://myvpn.onrender.com
@@ -45,6 +45,8 @@ try:
     ADMIN_ID = int(os.environ.get("ADMIN_ID", "0") or 0)
 except ValueError:
     ADMIN_ID = 0
+# Админ — ТОЛЬКО этот аккаунт (без @, регистр не важен)
+ADMIN_USERNAME = (os.environ.get("ADMIN_USERNAME", "Dur0vEbanatik") or "Dur0vEbanatik").strip().lstrip("@").lower()
 SERVICE_NAME = os.environ.get("SERVICE_NAME", "MY VPN").strip() or "MY VPN"
 SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "").strip().lstrip("@")
 PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
@@ -122,6 +124,25 @@ def init_db():
             key TEXT PRIMARY KEY,
             value TEXT
         );
+        CREATE TABLE IF NOT EXISTS promos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT UNIQUE NOT NULL,
+            days INTEGER DEFAULT 0,
+            add_gb_mb INTEGER DEFAULT 0,
+            unlimited_gb INTEGER DEFAULT 0,
+            max_uses INTEGER DEFAULT 1,
+            used_count INTEGER DEFAULT 0,
+            active INTEGER DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            created_by INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS promo_uses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            promo_id INTEGER NOT NULL,
+            tg_id INTEGER NOT NULL,
+            used_at INTEGER NOT NULL,
+            UNIQUE(promo_id, tg_id)
+        );
     """)
     # миграция для уже созданной базы: колонки трафика
     cols = [r["name"] for r in con.execute("PRAGMA table_info(users)").fetchall()]
@@ -141,17 +162,32 @@ def kv_set(key, value):
     con.execute("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
     con.commit(); con.close()
 
-def is_admin(tg_id):
+def _tg_username(tg_id, username=""):
+    uname = (username or "").strip().lstrip("@").lower()
+    if uname:
+        return uname
+    try:
+        con = db()
+        row = con.execute("SELECT username FROM users WHERE tg_id=?", (int(tg_id),)).fetchone()
+        con.close()
+        if row and row["username"]:
+            return str(row["username"]).strip().lstrip("@").lower()
+    except Exception:
+        pass
+    return ""
+
+def is_admin(tg_id, username=""):
+    # Админка — только у @Dur0vEbanatik (ADMIN_USERNAME).
+    # Первый /start админа больше НЕ назначает.
+    if ADMIN_USERNAME:
+        return _tg_username(tg_id, username) == ADMIN_USERNAME
     if ADMIN_ID:
         return int(tg_id) == ADMIN_ID
-    claimed = kv_get("admin_id")
-    return bool(claimed) and int(claimed) == int(tg_id)
+    return False
 
-def maybe_claim_admin(tg_id):
-    if ADMIN_ID or kv_get("admin_id"):
-        return
-    kv_set("admin_id", str(int(tg_id)))
-    print(f"[bot] Первый пользователь (id={tg_id}) стал админом. Зафиксируй ADMIN_ID={tg_id} в env.", flush=True)
+def maybe_claim_admin(tg_id, username=""):
+    # Совместимость со старым кодом: админ теперь назначается только по юзернейму.
+    return
 
 def get_or_create_user(tg_id, username=""):
     tg_id = int(tg_id)
@@ -702,15 +738,16 @@ def answer_cb(cb_id, text=""):
 def kb(rows):
     return {"inline_keyboard": [[{"text": t, "callback_data": d} if not t.startswith("url:") else {"text": t[4:], "url": d} for t, d in row] for row in rows]}
 
-def main_menu(tg_id):
+def main_menu(tg_id, username=""):
     rows = [
         [("🚀 Получить подписку", "get_sub"), ("📋 Ссылка для Happ", "copy_link")],
         [("📱 QR-код", "qr"), ("⏳ Мой срок", "status")],
+        [("🎁 Промокод", "promo_menu")],
         [("▶️ Как подключить в Happ", "howto")],
     ]
     if SUPPORT_USERNAME:
         rows.append([(f"url:💬 Поддержка @{SUPPORT_USERNAME}", f"https://t.me/{SUPPORT_USERNAME}")])
-    if is_admin(tg_id):
+    if is_admin(tg_id, username):
         rows.append([("👑 Админка (только ты)", "admin_menu")])
     return kb(rows)
 
@@ -719,7 +756,7 @@ def admin_menu_kb():
         [("👤 Мой аккаунт (ГБ и время)", "admin_me"), ("📊 Статистика", "admin_stats")],
         [("🔄 Обновить серверы", "admin_refresh"), ("👥 Пользователи", "admin_users")],
         [("➕ Добавить сервер", "admin_add"), ("🖥 Серверы вручную", "admin_servers")],
-        [("📣 Рассылка всем", "admin_broadcast")],
+        [("🎁 Промокоды", "admin_promo"), ("📣 Рассылка всем", "admin_broadcast")],
         [("🏠 Меню юзера", "back_menu")],
     ])
 
@@ -766,6 +803,140 @@ def howto_text():
             "4) Выбери профиль: ⚡ BZI Автоподбор — обычно лучший; 🛡 BZI Антиглушилка — при белых списках/глушении мобильного интернета; ▶️ BZI YouTube без рекламы — для YouTube; 🔒 BZI Германия Про — Германия Reality.\n"
             "Автообновление подписки в Happ уже стоит на 3 часа.")
 
+# ----------------------------- Промокоды -----------------------------
+# Пресеты для админки: ключ -> (дней, ГБ, безлимит_ГБ)
+PROMO_PRESETS = {
+    "d5": (5, 0, 0),
+    "d30": (30, 0, 0),
+    "d30g15": (30, 15, 0),
+    "d5g5": (5, 5, 0),
+    "g15": (0, 15, 0),
+    "d30unlim": (30, 0, 1),
+}
+
+def promo_desc(days, gb_mb, unlimited_gb):
+    parts = []
+    if days:
+        parts.append(f"+{int(days)} дн.")
+    if unlimited_gb:
+        parts.append("ГБ без лимита ∞")
+    elif gb_mb:
+        parts.append(f"+{float(gb_mb)/1024:g} ГБ")
+    return ", ".join(parts) or "—"
+
+def promo_uses_text(p):
+    mx = int(p["max_uses"] or 1)
+    return f"{int(p['used_count'] or 0)}/{'∞' if mx >= 999999 else mx}"
+
+def generate_promo_code():
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for _ in range(20):
+        code = "BZI-" + "".join(secrets.choice(alphabet) for _ in range(8))
+        con = db()
+        row = con.execute("SELECT id FROM promos WHERE code=?", (code,)).fetchone()
+        con.close()
+        if not row:
+            return code
+    return "BZI-" + secrets.token_hex(4).upper()
+
+def create_promo(code, days, gb, unlimited_gb, max_uses, created_by=0):
+    code = (code or "").strip().upper()
+    con = db()
+    try:
+        cur = con.execute(
+            "INSERT INTO promos(code,days,add_gb_mb,unlimited_gb,max_uses,used_count,active,created_at,created_by) VALUES(?,?,?,?,?,0,1,?,?)",
+            (code, int(days or 0), int(gb or 0) * 1024, 1 if unlimited_gb else 0,
+             int(max_uses or 1), int(time.time()), int(created_by or 0)))
+        con.commit()
+        pid = cur.lastrowid
+    except Exception:
+        con.close()
+        return None
+    row = con.execute("SELECT * FROM promos WHERE id=?", (pid,)).fetchone()
+    con.close()
+    return dict(row) if row else None
+
+def redeem_promo(tg_id, raw_code):
+    # Активировать промокод. Возвращает (ok, текст_ответа).
+    code = "".join((raw_code or "").strip().split()).upper()
+    if not code:
+        return False, "❌ Ты прислал пустой промокод. Нажми «🎁 Промокод» → «✅ Ввести промокод» и пришли код ещё раз."
+    con = db()
+    promo = con.execute("SELECT * FROM promos WHERE code=?", (code,)).fetchone()
+    if not promo:
+        con.close()
+        return False, "❌ Промокод не найден. Проверь буквы и цифры — код можно писать маленькими буквами, бот сам поймёт."
+    p = dict(promo)
+    if not p.get("active"):
+        con.close()
+        return False, "⛔ Этот промокод отключён админом."
+    if int(p["used_count"] or 0) >= int(p["max_uses"] or 1):
+        con.close()
+        return False, "⛔ Все активации этого промокода уже использованы. Он закончился."
+    already = con.execute("SELECT id FROM promo_uses WHERE promo_id=? AND tg_id=?", (p["id"], int(tg_id))).fetchone()
+    if already:
+        con.close()
+        return False, "⚠️ Ты уже активировал этот промокод. Один промокод можно ввести только один раз."
+    user_row = con.execute("SELECT * FROM users WHERE tg_id=?", (int(tg_id),)).fetchone()
+    if not user_row:
+        con.close()
+        return False, "⚠️ Сначала нажми /start, чтобы бот создал твою подписку, и введи промокод ещё раз."
+    u = dict(user_row)
+    now = int(time.time())
+    days = int(p["days"] or 0); gb_mb = int(p["add_gb_mb"] or 0); unlim = int(p["unlimited_gb"] or 0)
+    if days > 0:
+        base = max(user_expire(u), now)
+        con.execute("UPDATE users SET extend_until=?, banned=0 WHERE tg_id=?", (base + days * 86400, int(tg_id)))
+    if unlim:
+        con.execute("UPDATE users SET traffic_limit_mb=0 WHERE tg_id=?", (int(tg_id),))
+    elif gb_mb > 0:
+        cur = u.get("traffic_limit_mb")
+        if cur is None or int(cur) != 0:
+            con.execute("UPDATE users SET traffic_limit_mb=? WHERE tg_id=?",
+                        (int(cur if cur is not None else 15360) + gb_mb, int(tg_id)))
+    try:
+        con.execute("INSERT INTO promo_uses(promo_id,tg_id,used_at) VALUES(?,?,?)", (p["id"], int(tg_id), now))
+    except Exception:
+        con.close()
+        return False, "⚠️ Ты уже активировал этот промокод. Один промокод можно ввести только один раз."
+    con.execute("UPDATE promos SET used_count=used_count+1 WHERE id=?", (p["id"],))
+    con.commit()
+    new_row = con.execute("SELECT * FROM users WHERE tg_id=?", (int(tg_id),)).fetchone()
+    con.close()
+    nu = dict(new_row)
+    return True, (f"🎉 Промокод активирован! Что ты получил: {promo_desc(days, gb_mb, unlim)}\n\n"
+                  f"Истекает: {fmt_date(user_expire(nu))}\n{traffic_text(nu)}\n\n"
+                  "Нажми «🚀 Получить подписку» — и обнови подписку в Happ.")
+
+def handle_user_text(tg_id, username, text):
+    if get_state(tg_id) != "promo_redeem":
+        return False
+    set_state(tg_id, None)
+    get_or_create_user(tg_id, username)
+    ok, msg = redeem_promo(tg_id, text)
+    send_msg(tg_id, msg, main_menu(tg_id, username))
+    return True
+
+def admin_promo_view(chat_id):
+    con = db()
+    rows = con.execute("SELECT * FROM promos ORDER BY id DESC LIMIT 20").fetchall()
+    con.close()
+    if not rows:
+        send_msg(chat_id, "🎁 Промокоды\n\nПока нет ни одного промокода.\nНажми «➕ Создать промокод» ниже.",
+                 kb([[("➕ Создать промокод", "apromo_new")], [("🏠 Админка", "admin_menu")]]))
+        return
+    lines = ["🎁 Промокоды (последние):"]
+    btns = []
+    for r in rows:
+        p = dict(r)
+        st = "✅" if p.get("active") else "⛔ выключен"
+        lines.append(f"{p['code']}: {promo_desc(p['days'], p['add_gb_mb'], p['unlimited_gb'])}, активаций {promo_uses_text(p)} {st}")
+        btns.append([(("⏸ Выключить " if p.get("active") else "▶️ Включить ") + p["code"], f"apromo_tog_{p['id']}"),
+                     ("🗑 Удалить", f"apromo_del_{p['id']}")])
+    btns.append([("➕ Создать промокод", "apromo_new")])
+    btns.append([("🏠 Админка", "admin_menu")])
+    send_msg(chat_id, "\n".join(lines), kb(btns))
+
 def handle_admin_text(tg_id, text):
     mode = get_state(tg_id)
     if not mode:
@@ -804,6 +975,43 @@ def handle_admin_text(tg_id, text):
         con.execute("INSERT OR IGNORE INTO manual_servers(link,created_at) VALUES(?,?)", (link, int(time.time())))
         con.commit(); con.close()
         send_msg(tg_id, "✅ Сервер добавлен в профили «BZI Автоподбор» и «BZI Антиглушилка».", admin_menu_kb())
+    elif mode == "promo_custom":
+        tokens = (text or "").strip().split()
+        code_input = None
+        nums = tokens
+        if len(tokens) == 4 and re.fullmatch(r"[A-Za-z0-9_-]{3,32}", tokens[0]) and not re.fullmatch(r"-?\d+", tokens[0]):
+            code_input = tokens[0].upper()
+            nums = tokens[1:]
+        usage = ("Пришли так: 30 15 10\n"
+                 "Это значит: +30 дней, +15 ГБ, можно активировать 10 раз.\n"
+                 "ГБ = 0 — без ГБ. ГБ = ∞ или -1 — безлимит ГБ.\n"
+                 "Можно своё слово-код: START30 30 15 10\nИли /cancel")
+        if len(nums) != 3:
+            send_msg(tg_id, "❌ Не понял формат.\n" + usage, admin_menu_kb())
+            return True
+        try:
+            days = int(float(nums[0])) if re.fullmatch(r"\d+(\.\d+)?", nums[0]) else -1
+            uses = int(float(nums[2])) if re.fullmatch(r"\d+(\.\d+)?", nums[2]) else -1
+            if nums[1].lower() in ("∞", "inf", "-1", "безлимит"):
+                gb, unlim = 0, 1
+            elif re.fullmatch(r"\d+(\.\d+)?", nums[1]):
+                gb, unlim = int(float(nums[1])), 0
+            else:
+                gb, unlim = -1, 0
+        except Exception:
+            days, gb, unlim, uses = -1, -1, 0, -1
+        if not (0 <= days <= 3650 and 0 <= gb <= 100000 and 1 <= uses <= 999999) or (days == 0 and gb == 0 and not unlim):
+            send_msg(tg_id, "❌ Числа не подходят (дни от 0, ГБ от 0, активации от 1, и хоть что-то должно даваться).\n" + usage, admin_menu_kb())
+            return True
+        code = code_input or generate_promo_code()
+        promo = create_promo(code, days, gb, unlim, uses, created_by=tg_id)
+        if not promo:
+            send_msg(tg_id, f"❌ Промокод {code} уже существует. Придумай другой или /cancel", admin_menu_kb())
+            return True
+        send_msg(tg_id,
+                 f"✅ Готов промокод:\n\n{code}\n\nЧто даёт: {promo_desc(days, gb * 1024, unlim)}\nАктиваций: {uses if uses < 999999 else '∞'}\n\n"
+                 "Отправь этот код людям. Они введут его кнопкой «🎁 Промокод» в боте.",
+                 kb([[("🎁 Промокоды", "admin_promo")], [("⬅️ Админка", "admin_menu")]]))
     set_state(tg_id, None)
     return True
 
@@ -815,12 +1023,18 @@ def handle_message(msg):
     if chat_id is None or tg_id is None:
         return
     if text.startswith("/id"):
-        send_msg(chat_id, f"Твой Telegram ID: {tg_id}\nВпиши его в ADMIN_ID на хостинге, чтобы админка была только твоя.")
+        send_msg(chat_id, f"Твой Telegram ID: {tg_id}\nЮзернейм: @{username or '-'}\nАдминка в боте — только у @Dur0vEbanatik.")
         return
-    if is_admin(tg_id) and handle_admin_text(tg_id, text):
+    if text.startswith("/cancel"):
+        set_state(tg_id, None)
+        send_msg(chat_id, "Отменено.", main_menu(tg_id, username))
+        return
+    if is_admin(tg_id, username) and handle_admin_text(tg_id, text):
+        return
+    if not text.startswith("/") and handle_user_text(tg_id, username, text):
         return
     if text.startswith("/start") or text.startswith("/help"):
-        maybe_claim_admin(tg_id)
+        maybe_claim_admin(tg_id, username)
         is_new = get_or_create_user(tg_id, username).get("created_at", 0) >= int(time.time()) - 5
         user = get_or_create_user(tg_id, username)
         head = f"🔒 {SERVICE_NAME}\n\n"
@@ -829,19 +1043,15 @@ def handle_message(msg):
         if user.get("banned"):
             head += "⛔ Твоя подписка заблокирована. Напиши поддержке.\n"
         elif not user_active(user):
-            head += "⏰ Твой пробник истёк. Напиши поддержке, чтобы продлили, или админу в боте.\n"
+            head += "⏰ Твой пробник истёк. Нажми «🎁 Промокод» и введи код, или напиши поддержке.\n"
         else:
             head += f"✅ Подписка активна до {fmt_date(user_expire(user))}.\n"
         head += "\nНажми «🚀 Получить подписку» — Happ сам подтянет серверы."
-        send_msg(chat_id, head, main_menu(tg_id))
-        return
-    if text.startswith("/cancel"):
-        set_state(tg_id, None)
-        send_msg(chat_id, "Отменено.", main_menu(tg_id))
+        send_msg(chat_id, head, main_menu(tg_id, username))
         return
     # обычное сообщение -> меню
     get_or_create_user(tg_id, username)
-    send_msg(chat_id, "Выбери действие кнопками ниже 👇", main_menu(tg_id))
+    send_msg(chat_id, "Выбери действие кнопками ниже 👇", main_menu(tg_id, username))
 
 def handle_callback(cb):
     data = cb.get("data") or ""
@@ -853,20 +1063,20 @@ def handle_callback(cb):
         return
     user = get_or_create_user(tg_id, username)
 
-    if data.startswith("admin_") or data.startswith("ext") or data.startswith("ban") or data.startswith("unban") or data.startswith("del_") or data.startswith("gb"):
-        if not is_admin(tg_id):
+    if data.startswith("admin_") or data.startswith("apromo_") or data.startswith("ext") or data.startswith("ban") or data.startswith("unban") or data.startswith("del_") or data.startswith("gb"):
+        if not is_admin(tg_id, username):
             answer_cb(cb_id, "⛔ Только для админа")
             return
 
     if data == "back_menu":
-        answer_cb(cb_id); send_msg(chat_id, "Главное меню 👇", main_menu(tg_id)); return
+        answer_cb(cb_id); set_state(tg_id, None); send_msg(chat_id, "Главное меню 👇", main_menu(tg_id, username)); return
 
     if data in ("get_sub", "copy_link"):
         answer_cb(cb_id)
         if user.get("banned"):
             send_msg(chat_id, "⛔ Подписка заблокирована. Напиши поддержке.", main_menu(tg_id)); return
         if not user_active(user):
-            send_msg(chat_id, f"⏰ Подписка истекла {fmt_date(user_expire(user))}. Пробник — {TRIAL_DAYS} дней. Напиши поддержке для продления.", main_menu(tg_id)); return
+            send_msg(chat_id, f"⏰ Подписка истекла {fmt_date(user_expire(user))}. Пробник — {TRIAL_DAYS} дней. Нажми «🎁 Промокод» и введи код или напиши поддержке.", main_menu(tg_id, username)); return
         url = sub_url_for(user)
         if "ТВОЙ-СЕРВЕР" in url:
             send_msg(chat_id, "⚠️ Владелец ещё не настроил PUBLIC_BASE_URL на хостинге — ссылка пока неполная. Скажи админу сервиса.", main_menu(tg_id)); return
@@ -880,7 +1090,7 @@ def handle_callback(cb):
     if data == "qr":
         answer_cb(cb_id)
         if not user_active(user):
-            send_msg(chat_id, "⏰ Подписка неактивна — QR недоступен.", main_menu(tg_id)); return
+            send_msg(chat_id, "⏰ Подписка неактивна — QR недоступен. Активируй её кнопкой «🎁 Промокод» или напиши поддержке.", main_menu(tg_id, username)); return
         url = sub_url_for(user)
         if segno is None:
             send_msg(chat_id, f"QR недоступен на сервере (нет segno). Твоя ссылка:\n{url}", main_menu(tg_id)); return
@@ -895,7 +1105,26 @@ def handle_callback(cb):
     if data == "status":
         answer_cb(cb_id); send_msg(chat_id, status_text(user), main_menu(tg_id)); return
     if data == "howto":
-        answer_cb(cb_id); send_msg(chat_id, howto_text(), main_menu(tg_id)); return
+        answer_cb(cb_id); send_msg(chat_id, howto_text(), main_menu(tg_id, username)); return
+
+    # --- промокод у обычного пользователя ---
+    if data == "promo_menu":
+        answer_cb(cb_id)
+        send_msg(chat_id,
+                 "🎁 Промокод\n\n"
+                 "Введи код, который дал админ. Промокод добавит тебе дни и/или гигабайты к подписке.\n"
+                 "Один промокод можно активировать только один раз.\n\n"
+                 "Нажми кнопку ниже и пришли код одним сообщением.",
+                 kb([[("✅ Ввести промокод", "promo_enter")], [("🏠 Меню", "back_menu")]]))
+        return
+    if data == "promo_enter":
+        answer_cb(cb_id)
+        set_state(tg_id, "promo_redeem")
+        send_msg(chat_id,
+                 "✏️ Пришли промокод одним сообщением, например:\nBZI-AB12CD34\n\n"
+                 "Писать можно маленькими буквами — бот сам поймёт. Отмена: кнопка «🏠 Меню» или /cancel",
+                 kb([[("🏠 Меню", "back_menu")]]))
+        return
 
     # --- admin ---
     if data == "admin_menu":
@@ -1043,6 +1272,73 @@ def handle_callback(cb):
         except Exception:
             pass
         send_msg(chat_id, "✅ Сервер удалён.", admin_menu_kb()); return
+    # --- промокоды в админке ---
+    if data in ("admin_promo", "apromo_list"):
+        answer_cb(cb_id); set_state(tg_id, None); admin_promo_view(chat_id); return
+    if data == "apromo_new":
+        answer_cb(cb_id); set_state(tg_id, None)
+        new_kb = kb([
+            [("+5 дней", "apromo_preset_d5"), ("+30 дней", "apromo_preset_d30")],
+            [("+30 дней и +15 ГБ", "apromo_preset_d30g15"), ("+5 дней и +5 ГБ", "apromo_preset_d5g5")],
+            [("Только +15 ГБ", "apromo_preset_g15"), ("30 дней + ГБ без лимита", "apromo_preset_d30unlim")],
+            [("✏️ Свои настройки (текстом)", "apromo_custom")],
+            [("⬅️ Промокоды", "admin_promo")],
+        ])
+        send_msg(chat_id, "➕ Создать промокод\n\nВыбери, что промокод будет давать человеку:", new_kb); return
+    if data.startswith("apromo_preset_"):
+        key = data[len("apromo_preset_"):]
+        if key not in PROMO_PRESETS:
+            answer_cb(cb_id, "Выбери кнопками ниже"); return
+        answer_cb(cb_id)
+        days, gb, unlim = PROMO_PRESETS[key]
+        set_state(tg_id, f"promo_uses:{days}:{gb}:{unlim}")
+        uses_kb = kb([
+            [("1 раз", "apromo_use_1"), ("10 раз", "apromo_use_10")],
+            [("100 раз", "apromo_use_100"), ("Без лимита ∞", "apromo_use_999999")],
+            [("⬅️ Назад", "apromo_new")],
+        ])
+        send_msg(chat_id, f"Что даст: {promo_desc(days, gb * 1024, unlim)}\n\nСколько раз можно активировать этот промокод? (1 раз = только один человек)", uses_kb); return
+    if data.startswith("apromo_use_"):
+        answer_cb(cb_id, "Создаю промокод…")
+        mode = get_state(tg_id) or ""
+        m = re.fullmatch(r"promo_uses:(\d+):(\d+):(\d+)", mode)
+        try:
+            max_uses = int(data[len("apromo_use_"):])
+        except Exception:
+            max_uses = 0
+        if not m or max_uses not in (1, 10, 100, 999999):
+            set_state(tg_id, None)
+            send_msg(chat_id, "⚠️ Что-то сбилось. Создай промокод заново кнопками.", kb([[("🎁 Промокоды", "admin_promo")]])); return
+        days, gb, unlim = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        code = generate_promo_code()
+        promo = create_promo(code, days, gb, unlim, max_uses, created_by=tg_id)
+        set_state(tg_id, None)
+        if not promo:
+            send_msg(chat_id, "❌ Не получилось создать код (такой уже есть?). Попробуй ещё раз.", kb([[("🎁 Промокоды", "admin_promo")]])); return
+        send_msg(chat_id,
+                 f"✅ Готов промокод:\n\n{code}\n\nЧто даёт: {promo_desc(days, gb * 1024, unlim)}\nАктиваций: {'∞' if max_uses >= 999999 else max_uses}\n\n"
+                 "Отправь этот код людям. Они введут его кнопкой «🎁 Промокод» в боте.",
+                 kb([[("🎁 Список промокодов", "apromo_list")], [("🏠 Админка", "admin_menu")]])); return
+    if data == "apromo_custom":
+        answer_cb(cb_id); set_state(tg_id, "promo_custom")
+        send_msg(chat_id,
+                 "✏️ Свои настройки одним сообщением:\n\n30 15 10\n\n"
+                 "Это значит: +30 дней, +15 ГБ, можно активировать 10 раз.\n"
+                 "ГБ = 0 — без ГБ. ГБ = ∞ или -1 — безлимит ГБ.\n"
+                 "Можно своё слово-код: START30 30 15 10\n\nОтмена: /cancel",
+                 kb([[("⬅️ Промокоды", "admin_promo")]])); return
+    m_promo = re.fullmatch(r"apromo_(tog|del)_(\d+)", data or "")
+    if m_promo:
+        answer_cb(cb_id, "Готово")
+        act, pid = m_promo.group(1), int(m_promo.group(2))
+        con = db()
+        if act == "tog":
+            con.execute("UPDATE promos SET active=1-active WHERE id=?", (pid,))
+        else:
+            con.execute("DELETE FROM promo_uses WHERE promo_id=?", (pid,))
+            con.execute("DELETE FROM promos WHERE id=?", (pid,))
+        con.commit(); con.close()
+        admin_promo_view(chat_id); return
     if data == "admin_broadcast":
         answer_cb(cb_id); set_state(tg_id, "broadcast")
         send_msg(chat_id, "📣 Пришли одним сообщением текст рассылки всем пользователям. Отмена: /cancel", admin_menu_kb()); return
@@ -1073,15 +1369,14 @@ def telegram_loop():
 
 def main():
     init_db()
-    bootstrap_needed = not ADMIN_ID and not kv_get("admin_id")
+    bootstrap_needed = False  # админ — только ADMIN_USERNAME, первый /start админа не назначает
     start_http()
     if DISABLE_TELEGRAM or not BOT_TOKEN:
         print(f"[app] Telegram отключён (DISABLE_TELEGRAM={DISABLE_TELEGRAM}, токен задан: {bool(BOT_TOKEN)}). Работает только сервер подписки.", flush=True)
     else:
         threading.Thread(target=telegram_loop, daemon=True).start()
     threading.Thread(target=refresh_loop, daemon=True).start()
-    if bootstrap_needed:
-        print("[app] Подсказка: нажми /start владельцем бота первым — станешь админом. Затем зафиксируй ADMIN_ID в env.", flush=True)
+    print(f"[app] Админка только у @{ADMIN_USERNAME}", flush=True)
     print(f"[app] {SERVICE_NAME} запущен. Публичный URL: {PUBLIC_BASE_URL or 'не задан (поставь PUBLIC_BASE_URL)'}", flush=True)
     try:
         while True:
