@@ -81,10 +81,6 @@ SOURCE_URLS = {
     "kort": "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni/vless.txt",
     "bypass": "https://raw.githubusercontent.com/whoahaow/rjsxrd/main/githubmirror/bypass/bypass-all.txt",
     "au1rxx": "https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt",
-    # CaptchaQ: проверка каждый час, сортировка по пингу (списки маленькие, но свежие)
-    "captcha_best": "https://raw.githubusercontent.com/CaptchaQ/vless-servers/main/working_best.txt",
-    "captcha_all": "https://raw.githubusercontent.com/CaptchaQ/vless-servers/main/working_all.txt",
-    "captcha_lite": "https://raw.githubusercontent.com/CaptchaQ/vless-servers/main/working_lite.txt",
 }
 KASNYSYS_URL = "https://kasnysys.github.io/vps.github.io/vless.json"
 
@@ -2346,17 +2342,23 @@ def refresh_servers():
     raw_counts["kasnysys"] = len(data["kasnysys"])
     # TCP-фильтр (кроме RU-протестированных списков: их уже проверили в России,
     # наш EU-TCP может ошибочно отрезать то, что работает только через RU-сети/SNI)
-    NO_TCP = {"mobile", "igblack", "igblackmob", "igwhite", "igwhitecidr", "captcha_best", "captcha_all", "captcha_lite"}
+    NO_TCP = {"mobile", "igblack", "igblackmob", "igwhite", "igwhitecidr"}
     tcp_cache = {}
     alive = {}
     for key, lst in data.items():
         alive[key] = lst if key in NO_TCP else _tcp_filter(lst, tcp_cache)
     print("[sources] tcp alive:", {k: len(v) for k, v in alive.items()}, flush=True)
     all_pool = []
-    for key in ["captcha_best", "captcha_lite", "igblack", "igblackmob", "igwhite", "igwhitecidr", "mobile", "main", "reality", "captcha_all", "bypass", "kort", "au1rxx", "kasnysys", "DE", "NL", "FI", "PL", "FR", "GB", "SE", "EE", "LV", "LT", "US"]:
+    for key in ["igblack", "igblackmob", "igwhite", "igwhitecidr", "mobile", "au1rxx", "main", "reality", "bypass", "kort", "kasnysys", "DE", "NL", "FI", "PL", "FR", "GB", "SE", "EE", "LV", "LT", "US"]:
         all_pool += alive.get(key, [])
-    # Автовыбор: большой микс reality/tcp + xhttp/ws + tls
-    auto = take_mixed(all_pool, 120)
+    # Автовыбор пересобран по замерам: сначала igareck (проверка ИЗ РОССИИ каждые 2-4ч),
+    # mobile и ежечасно HTTP-верифицированный Au1rxx; generic-списки — только добор до 120.
+    auto, auto_seen = [], set()
+    _add_diverse(sorted(alive.get("igblack", []), key=pref), 50, auto, auto_seen, 120)
+    _add_diverse(sorted(alive.get("igblackmob", []), key=pref), 30, auto, auto_seen, 120)
+    _add_diverse(sorted(alive.get("au1rxx", []), key=pref), 30, auto, auto_seen, 120)
+    _add_diverse(sorted(alive.get("mobile", []), key=pref), 40, auto, auto_seen, 120)
+    _add_diverse(sorted(all_pool, key=pref), 120, auto, auto_seen, 120)
     # При глушилках: ПРИОРИТЕТ — списки, протестированные внутри RU.
     # Порядок важен: сначала белые списки, потом мобильные, потом RU-SNI фронты kort.
     glue_seen = set(); glue = []
@@ -2374,22 +2376,24 @@ def refresh_servers():
     _add_diverse(sorted(alive.get("kort", []), key=pref), 60, glue, glue_seen, GLUE_N)
     # RU-протестированный igblack (все транспорты) — до 40
     _add_diverse(sorted(alive.get("igblack", []), key=pref), 40, glue, glue_seen, GLUE_N)
-    # Свежий CaptchaQ — до 20
-    _add_diverse(list(alive.get("captcha_best", [])) + list(alive.get("captcha_lite", [])), 20, glue, glue_seen, GLUE_N)
-    # Добор из общего пула любыми транспортами до GLUE_N
+    # Добор: сначала ежечасно HTTP-верифицированный Au1rxx, потом generic-пул
+    _add_diverse(sorted(alive.get("au1rxx", []), key=pref), 30, glue, glue_seen, GLUE_N)
     _add_diverse(sorted(all_pool, key=pref), GLUE_N, glue, glue_seen, GLUE_N)
     # YouTube без рекламы: ближайшие страны NL/DE/FI/PL (+ RU-протестированные оттуда же)
     yt_pool = [c for c in all_pool if country_of(c) in ("NL", "DE", "FI", "PL", "EE", "GB")]
-    youtube = take_mixed(yt_pool, 90) if len(yt_pool) >= 10 else take_mixed(all_pool, 90)
-    # DE: сначала Reality+TCP по Германии (до 36), сверху — остальные транспорты Германии
-    # (Reality XHTTP/gRPC, TLS) до 60 всего: если один транспорт глушат, другие живут.
-    de_pool = ([c for c in alive.get("DE", []) if c["security"] == "reality" and c["transport"] == "tcp"]
-               + [c for c in alive.get("igblack", []) if c["security"] == "reality" and c["transport"] == "tcp" and country_of(c) == "DE"]
-               + [c for c in alive.get("igblackmob", []) if c["security"] == "reality" and c["transport"] == "tcp" and country_of(c) == "DE"]
-               + [c for c in alive.get("kasnysys", []) if c["security"] == "reality" and c["transport"] == "tcp" and country_of(c) == "DE"]
-               + [c for c in alive.get("captcha_all", []) if c["security"] == "reality" and c["transport"] == "tcp" and country_of(c) == "DE"])
+    yt_ru = [c for c in (alive.get("igblack", []) + alive.get("igblackmob", []))
+             if country_of(c) in ("NL", "DE", "FI", "PL", "EE", "GB")]
+    youtube, yt_seen = [], set()
+    _add_diverse(sorted(yt_ru, key=pref), 50, youtube, yt_seen, 90)
+    _add_diverse(sorted(yt_pool, key=pref), 90, youtube, yt_seen, 90)
+    if len(youtube) < 10:
+        youtube = take_mixed(all_pool, 90)
+    # DE пересобран: сначала RU-протестированная Германия из igareck (до 40, любые транспорты),
+    # сверху квоты XHTTP/WS/gRPC и TLS из общего DE-пула + добор до 60.
+    de_ru = ([c for c in alive.get("igblack", []) if country_of(c) == "DE"]
+             + [c for c in alive.get("igblackmob", []) if country_of(c) == "DE"])
     de_seen, de = set(), []
-    _add_diverse(sorted(de_pool, key=pref), 36, de, de_seen, 60)
+    _add_diverse(sorted(de_ru, key=pref), 40, de, de_seen, 60)
     de_all = [c for c in all_pool if country_of(c) == "DE"]
     # Гарантированные квоты другим транспортерам Германии, иначе pref доберёт только reality/tcp.
     _add_diverse(sorted([c for c in de_all if c["transport"] in ("xhttp", "ws", "grpc")], key=pref), 8, de, de_seen, 60)
@@ -2400,6 +2404,8 @@ def refresh_servers():
     for cc, ckey, clim in COUNTRY_SPECS:
         pool = (list(alive.get(cc, []))
                 + [c for c in alive.get("igblack", []) if country_of(c) == cc]
+                + [c for c in alive.get("igblackmob", []) if country_of(c) == cc]
+                + [c for c in alive.get("au1rxx", []) if country_of(c) == cc]
                 + [c for c in alive.get("kasnysys", []) if country_of(c) == cc])
         if len(pool) < 5:
             pool += [c for c in all_pool if country_of(c) == cc]
