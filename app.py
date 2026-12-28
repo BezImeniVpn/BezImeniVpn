@@ -48,7 +48,8 @@ except ValueError:
 # Админ — ТОЛЬКО этот аккаунт (без @, регистр не важен)
 ADMIN_USERNAME = (os.environ.get("ADMIN_USERNAME", "Dur0vEbanatik") or "Dur0vEbanatik").strip().lstrip("@").lower()
 SERVICE_NAME = os.environ.get("SERVICE_NAME", "MY VPN").strip() or "MY VPN"
-SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "").strip().lstrip("@")
+SUPPORT_USERNAME = (os.environ.get("SUPPORT_USERNAME") or "Dur0vEbanatik").strip().lstrip("@")
+BOT_USERNAME = (os.environ.get("BOT_USERNAME") or "BezImeniVpn_Bot").strip().lstrip("@")
 PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "8000") or 8000)
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.db"))
@@ -2490,6 +2491,264 @@ def generate_profiles():
             profiles.append(make_profile(title, servers))
     return profiles
 
+LANDING_HTML_RAW = r"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__SERVICE_NAME__ — без имени, без следа</title>
+<meta name="description" content="BezImeni VPN: обход белых списков и глушилок, YouTube без рекламы, автовыбор сервера в Happ. 5 дней бесплатно в Telegram-боте.">
+<style>
+:root{--green:#39ff8e;--green2:#16d96a;--dark:#04121f;--card:#0a1e33cc;--line:#1f4d73;--txt:#eaf6ff;--muted:#9fb8d8}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(900px 600px at 85% -10%,#14532d66,transparent 60%),radial-gradient(800px 700px at -10% 30%,#1d4ed866,transparent 55%),linear-gradient(180deg,#04101d,#071a2e 55%,#04121f);color:var(--txt);min-height:100vh;overflow-x:hidden}
+.glow{position:fixed;border-radius:50%;filter:blur(70px);opacity:.5;pointer-events:none;z-index:0}
+.g1{width:340px;height:340px;background:#16d96a55;top:-80px;right:-60px;animation:drift 9s ease-in-out infinite alternate}
+.g2{width:300px;height:300px;background:#2563eb55;bottom:-60px;left:-80px;animation:drift 12s ease-in-out infinite alternate-reverse}
+@keyframes drift{from{transform:translateY(0)}to{transform:translateY(40px)}}
+.wrap{position:relative;z-index:1;max-width:980px;margin:0 auto;padding:28px 18px 60px}
+.badge{display:inline-flex;gap:8px;align-items:center;background:#0a2c1acc;border:1px solid #1db95466;color:var(--green);border-radius:999px;padding:7px 16px;font-weight:700;font-size:14px;letter-spacing:.4px}
+.hero{text-align:center;padding-top:18px}
+h1{font-size:clamp(44px,9vw,84px);line-height:1.02;margin:18px 0 8px;font-weight:900;letter-spacing:-1px}
+h1 .vpn{color:var(--green);text-shadow:0 0 26px #39ff8e88}
+.slogan{font-size:clamp(16px,3.4vw,22px);color:var(--muted);margin:0 0 6px}
+.slogan b{color:var(--green)}
+.molebox{position:relative;margin:22px auto 4px;width:min(330px,74vw)}
+.mole{width:100%;height:auto;border-radius:28px;box-shadow:0 0 0 2px #39ff8e33,0 24px 60px #00000099,0 0 60px #39ff8e26;cursor:pointer;animation:floaty 3.2s ease-in-out infinite;user-select:none;-webkit-tap-highlight-color:transparent}
+@keyframes floaty{0%,100%{transform:translateY(0) rotate(-.4deg)}50%{transform:translateY(-10px) rotate(.4deg)}}
+.bubble{position:absolute;left:50%;top:-14px;transform:translate(-50%,-100%) scale(.9);background:#eafff3;color:#04240f;font-weight:800;padding:10px 16px;border-radius:16px;font-size:15px;opacity:0;pointer-events:none;transition:.25s;max-width:92%;box-shadow:0 10px 30px #0008}
+.bubble.show{opacity:1;transform:translate(-50%,-100%) scale(1)}
+.bubble:after{content:"";position:absolute;left:50%;bottom:-8px;transform:translateX(-50%);border:9px solid transparent;border-top-color:#eafff3;border-bottom:0}
+.eggs{margin-top:10px;color:var(--muted);font-size:14px}
+.eggs b{color:var(--green)}
+.cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin:26px 0 8px}
+.btn{display:inline-flex;align-items:center;gap:10px;text-decoration:none;font-weight:900;border-radius:18px;padding:17px 28px;font-size:18px;transition:.18s;border:2px solid transparent}
+.btn:active{transform:scale(.97)}
+.btn-bot{background:linear-gradient(180deg,#4dff9d,#17c964);color:#03240f;box-shadow:0 12px 34px #39ff8e44,0 0 0 1px #39ff8e66}
+.btn-bot:hover{box-shadow:0 16px 44px #39ff8e66,0 0 0 1px #39ff8eaa;transform:translateY(-2px)}
+.btn-sup{background:transparent;color:var(--txt);border-color:var(--line)}
+.btn-sup:hover{border-color:var(--green);color:var(--green)}
+.ticker{overflow:hidden;border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:34px -18px 0;padding:10px 0;background:#04101daa}
+.ticker-track{display:flex;gap:0;width:max-content;animation:tick 26s linear infinite}
+.ticker span{white-space:nowrap;font-weight:800;letter-spacing:1px;color:var(--muted);padding-right:12px}
+.ticker b{color:var(--green)}
+@keyframes tick{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+h2{font-size:clamp(26px,5vw,38px);margin:52px 0 6px;text-align:center}
+.sub{text-align:center;color:var(--muted);margin:0 auto 22px;max-width:640px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:26px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px 10px;text-align:center}
+.stat .num{font-size:26px;font-weight:900;color:var(--green)}
+.stat .lbl{color:var(--muted);font-size:13px;margin-top:2px}
+@media(max-width:640px){.stats{grid-template-columns:repeat(2,1fr)}}
+.chips{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
+.chip{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:10px 18px;font-weight:700;font-size:15px}
+.chip.hot{border-color:#39ff8e88;color:#baffd9;box-shadow:0 0 18px #39ff8e22}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+@media(max-width:720px){.steps{grid-template-columns:1fr}}
+.step{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:22px}
+.step .n{width:38px;height:38px;border-radius:12px;background:var(--green);color:#03240f;font-weight:900;display:flex;align-items:center;justify-content:center;font-size:18px;margin-bottom:12px}
+.step p{color:var(--muted);margin:0;line-height:1.5}
+.step b{color:var(--txt)}
+.promo{background:linear-gradient(135deg,#0b2f1a,#0a1e33);border:1px solid #1db95466;border-radius:24px;padding:26px;text-align:center;margin-top:14px}
+.roulette{text-align:center;background:var(--card);border:1px solid var(--line);border-radius:24px;padding:26px;margin-top:14px}
+#rouletteOut{font-size:22px;font-weight:900;min-height:60px;display:flex;align-items:center;justify-content:center;color:var(--green)}
+.small{color:var(--muted);font-size:13px}
+button.btn{cursor:pointer;font-family:inherit}
+footer{text-align:center;color:var(--muted);margin-top:56px;font-size:14px;line-height:1.9}
+footer a{color:var(--green);text-decoration:none;font-weight:700}
+.secret{background:none;border:0;color:#3d5a74;font-size:12px;cursor:pointer;padding:6px}
+.secret:hover{color:var(--green)}
+.confetti{position:fixed;width:9px;height:14px;z-index:50;pointer-events:none;top:-20px}
+body.party{animation:hue 2.4s linear infinite}
+@keyframes hue{from{filter:hue-rotate(0)}to{filter:hue-rotate(360deg)}}
+</style>
+</head>
+<body>
+<div class="glow g1"></div><div class="glow g2"></div>
+<div class="wrap">
+  <div class="hero">
+    <div class="badge">🎉 МЫ ОТКРЫЛИСЬ · ВЕРСИЯ 2.0</div>
+    <h1>BezImeni <span class="vpn">VPN</span></h1>
+    <p class="slogan"><b>Без имени.</b> Без следа. Без глушилок.</p>
+    <p class="sub">Обход белых списков, YouTube без рекламы и автовыбор самого быстрого сервера — всё в одном Telegram-боте для Happ.</p>
+    <div class="molebox">
+      <div class="bubble" id="moleSay">Привет! Я крот. Нажми на меня ещё разок…</div>
+      <img class="mole" id="mole" src="__AVATAR_URI__" alt="Крот BezImeni VPN" onerror="this.style.display='none'">
+    </div>
+    <div class="eggs">🥚 Пасхалок найдено: <b id="eggCount">0/3</b> <span>(подсказка: тыкай крота, жми секретные клавиши, не трогай маленькую кнопку внизу… или трогай)</span></div>
+    <div class="cta">
+      <a class="btn btn-bot" href="https://t.me/__BOT_USERNAME__" target="_blank" rel="noopener">🚀 Открыть бота · @__BOT_USERNAME__</a>
+      <a class="btn btn-sup" href="https://t.me/__SUPPORT_USERNAME__" target="_blank" rel="noopener">💬 Поддержка · @__SUPPORT_USERNAME__</a>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="num">11</div><div class="lbl">профилей в Happ</div></div>
+      <div class="stat"><div class="num">700+</div><div class="lbl">серверов в подписке</div></div>
+      <div class="stat"><div class="num">__TRIAL_DAYS__ дн.</div><div class="lbl">бесплатно новичкам</div></div>
+      <div class="stat"><div class="num">1 клик</div><div class="lbl">в боте — и ты в сети</div></div>
+    </div>
+  </div>
+
+  <div class="ticker"><div class="ticker-track">
+    <span>БЕЗ ИМЕНИ <b>•</b> БЕЗ СЛЕДА <b>•</b> БЕЛЫЕ СПИСКИ? НЕ СЛЫШАЛИ <b>•</b> ГЛУШИЛКИ? ПРОЕЗЖАЛИ <b>•</b> YOUTUBE БЕЗ РЕКЛАМЫ <b>•</b> __TRIAL_DAYS__ ДНЕЙ БЕСПЛАТНО <b>•</b> 1 КЛИК В TELEGRAM <b>•</b> </span>
+    <span aria-hidden="true">БЕЗ ИМЕНИ <b>•</b> БЕЗ СЛЕДА <b>•</b> БЕЛЫЕ СПИСКИ? НЕ СЛЫШАЛИ <b>•</b> ГЛУШИЛКИ? ПРОЕЗЖАЛИ <b>•</b> YOUTUBE БЕЗ РЕКЛАМЫ <b>•</b> __TRIAL_DAYS__ ДНЕЙ БЕСПЛАТНО <b>•</b> 1 КЛИК В TELEGRAM <b>•</b> </span>
+  </div></div>
+
+  <h2>🛡 Что внутри</h2>
+  <p class="sub">Главные профили — сверху, дальше выбирай страну сам:</p>
+  <div class="chips">
+    <span class="chip hot">⚡ BZI Автоподбор</span>
+    <span class="chip hot">🛡 BZI Антиглушилка</span>
+    <span class="chip hot">▶️ BZI YouTube без рекламы</span>
+    <span class="chip hot">🔒 BZI Германия Про</span>
+    <span class="chip">🇳🇱 Нидерланды</span><span class="chip">🇫🇮 Финляндия</span>
+    <span class="chip">🇵🇱 Польша</span><span class="chip">🇫🇷 Франция</span>
+    <span class="chip">🇬🇧 Великобритания</span><span class="chip">🇸🇪 Швеция</span><span class="chip">🇺🇸 США</span>
+  </div>
+
+  <h2>📱 Как подключить</h2>
+  <p class="sub">Три шага — и интернет снова твой:</p>
+  <div class="steps">
+    <div class="step"><div class="n">1</div><p>Открой бота <b>@__BOT_USERNAME__</b> и нажми <b>«🚀 Получить подписку»</b>.</p></div>
+    <div class="step"><div class="n">2</div><p>Скопируй персональную ссылку. Новичкам — <b>__TRIAL_DAYS__ дней бесплатно</b>, без карты и регистрации.</p></div>
+    <div class="step"><div class="n">3</div><p>В Happ: <b>Подписки → «+» → Ссылка</b> — вставь, обнови и выбери ⚡ Автоподбор.</p></div>
+  </div>
+
+  <h2>🎁 Промокоды</h2>
+  <div class="promo">
+    <p style="margin:0 0 16px;line-height:1.6">Дали промокод в канале или от админа?<br>В боте жми <b>«🎁 Промокод»</b> — дни и гигабайты упадут сразу.</p>
+    <a class="btn btn-bot" href="https://t.me/__BOT_USERNAME__" target="_blank" rel="noopener">🎁 Ввести промокод в боте</a>
+  </div>
+
+  <h2>🎰 Рулетка сервера</h2>
+  <div class="roulette">
+    <div id="rouletteOut">Крути — крот выберет тебе страну 😎</div>
+    <button class="btn btn-bot" id="spinBtn" type="button">🎰 Крутить рулетку</button>
+    <p class="small">Это игрушка: настоящий пинг серверов мерит Happ уже после подключения.</p>
+  </div>
+
+  <footer>
+    <div>🔒 <b>__SERVICE_NAME__</b> · Без имени — без следа</div>
+    <div>Бот: <a href="https://t.me/__BOT_USERNAME__" target="_blank" rel="noopener">@__BOT_USERNAME__</a> · Поддержка: <a href="https://t.me/__SUPPORT_USERNAME__" target="_blank" rel="noopener">@__SUPPORT_USERNAME__</a></div>
+    <div class="small">Серверы публичные, отбираются проверкой из России и обновляются каждый час.</div>
+    <button class="secret" id="secretBtn" type="button">не нажимай</button>
+  </footer>
+</div>
+<script>
+(function(){
+  var found = {};
+  var countEl = document.getElementById("eggCount");
+  var say = document.getElementById("moleSay");
+  function setEgg(k){
+    if(found[k]) return;
+    found[k]=true;
+    var n=Object.keys(found).length;
+    countEl.textContent = n + "/3";
+    if(n===3){
+      bubble("🏆 ВСЕ ПАСХАЛКИ НАЙДЕНЫ! Ты легенда. А теперь — в бота за своими днями 😎");
+      confetti(120);
+    }
+  }
+  var sayTimer=null;
+  function bubble(t){
+    say.textContent=t;
+    say.classList.add("show");
+    clearTimeout(sayTimer);
+    sayTimer=setTimeout(function(){say.classList.remove("show")}, 3400);
+  }
+  function confetti(n){
+    var colors=["#39ff8e","#4da3ff","#ffd84d","#ff6b9d","#b388ff"];
+    for(var i=0;i<n;i++){
+      var d=document.createElement("div");
+      d.className="confetti";
+      d.style.left=(Math.random()*100)+"vw";
+      d.style.background=colors[i%colors.length];
+      d.style.transform="rotate("+(Math.random()*360)+"deg)";
+      document.body.appendChild(d);
+      var fall=d.animate([
+        {transform:"translateY(0) rotate(0deg)",opacity:1},
+        {transform:"translateY("+(window.innerHeight+60)+"px) rotate("+(360+Math.random()*540)+"deg)",opacity:.7}
+      ],{duration:2200+Math.random()*1800,easing:"cubic-bezier(.2,.7,.3,1)",delay:Math.random()*350});
+      fall.onfinish=(function(el){return function(){el.remove()}})(d);
+    }
+  }
+  // Пасхалка 1: тыкай крота
+  var phrases=[
+    "Глушилки? Не слышал. Я крот, я под землёй живу.",
+    "Белые списки? Мы их обходим. Это наша суперсила.",
+    "Тыкай ещё… у меня терпение бесконечное.",
+    "Пасхалка №1 найдена! Осталось две 🥚",
+    "Если интернет не работает — жми Антиглушилку. Проверено кротом.",
+    "Без имени — без следа. Запомни."
+  ];
+  var clicks=0, mole=document.getElementById("mole");
+  mole.addEventListener("click", function(){
+    clicks++;
+    if(clicks===1){ bubble(phrases[0]); return; }
+    if(clicks===2){ bubble(phrases[1]); return; }
+    if(clicks===3){ bubble(phrases[2]); return; }
+    if(clicks===4){ bubble(phrases[3]); setEgg("mole"); confetti(50); return; }
+    bubble(phrases[4 + (clicks % 2)]);
+  });
+  // Пасхалка 2: Konami
+  var seq=["ArrowUp","ArrowUp","ArrowDown","ArrowDown","ArrowLeft","ArrowRight","ArrowLeft","ArrowRight","b","a"];
+  var pos=0;
+  document.addEventListener("keydown", function(e){
+    var k = e.key.length===1 ? e.key.toLowerCase() : e.key;
+    if(k===seq[pos]){ pos++; } else { pos = (k===seq[0]) ? 1 : 0; }
+    if(pos===seq.length){
+      pos=0;
+      document.body.classList.add("party");
+      bubble("🎉 КОД KONAMI! Режим вечеринки на 3 секунды!");
+      confetti(80);
+      setEgg("konami");
+      setTimeout(function(){document.body.classList.remove("party")}, 3000);
+    }
+  });
+  // Пасхалка 3: секретная кнопка
+  document.getElementById("secretBtn").addEventListener("click", function(){
+    bubble("А я же предупреждал 😄 Скидка: ноль. Настроение: +100");
+    setEgg("secret");
+    confetti(35);
+  });
+  // Рулетка
+  var countries=[
+    ["🇳🇱 Нидерланды", 18],["🇩🇪 Германия", 24],["🇫🇮 Финляндия", 31],["🇵🇱 Польша", 27],
+    ["🇫🇷 Франция", 38],["🇬🇧 Великобритания", 35],["🇸🇪 Швеция", 33],["🇺🇸 США", 95],
+    ["⚡ Автовыбор Happ", 12],["🛡 Антиглушилка", 0]
+  ];
+  var out=document.getElementById("rouletteOut");
+  var spinning=null;
+  document.getElementById("spinBtn").addEventListener("click", function(){
+    if(spinning) return;
+    var ticks=0;
+    spinning=setInterval(function(){
+      ticks++;
+      var c=countries[Math.floor(Math.random()*countries.length)];
+      var ping = c[0].indexOf("Антиглушилка")>-1 ? "секретный" : (c[1]+Math.floor(Math.random()*22))+" мс*";
+      out.textContent = c[0] + " · " + ping;
+      if(ticks>16){
+        clearInterval(spinning); spinning=null;
+        out.textContent = "🎯 Выпало: " + c[0] + " — бери в боте и подключай!";
+        confetti(25);
+      }
+    }, 90);
+  });
+})();
+</script>
+</body>
+</html>"""
+
+def landing_html():
+    avatar_uri = ("data:image/jpeg;base64," + _GUI_AVATAR_B64) if _GUI_AVATAR_B64 else ""
+    page = LANDING_HTML_RAW
+    page = page.replace("__AVATAR_URI__", avatar_uri)
+    page = page.replace("__SERVICE_NAME__", html.escape(SERVICE_NAME))
+    page = page.replace("__BOT_USERNAME__", html.escape(BOT_USERNAME))
+    page = page.replace("__SUPPORT_USERNAME__", html.escape(SUPPORT_USERNAME or "Dur0vEbanatik"))
+    page = page.replace("__TRIAL_DAYS__", str(TRIAL_DAYS))
+    return page
+
 # ----------------------------- HTTP subscription server -----------------------------
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -2545,20 +2804,8 @@ class Handler(BaseHTTPRequestHandler):
                 headers["support-url"] = f"https://t.me/{SUPPORT_USERNAME}"
             self._send(200, body, "application/json; charset=utf-8", headers)
             return
-        # landing
-        name = html.escape(SERVICE_NAME)
-        page = f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<title>{name}</title><meta name="viewport" content="width=device-width, initial-scale=1">
-<style>body{{font-family:system-ui,sans-serif;background:#0f1115;color:#eee;max-width:640px;margin:40px auto;padding:0 16px;line-height:1.55}}
-.card{{background:#171b22;border-radius:14px;padding:20px}}code{{background:#000;padding:2px 6px;border-radius:6px}}a{{color:#7cc4ff}}</style></head>
-<body><div class="card"><h1>🔒 {name}</h1>
-<p>Подписка для Happ выдаётся в Telegram-боте сервиса.</p>
-<ol><li>Открой бота и нажми <b>«🚀 Получить подписку»</b> — новичкам даётся бесплатный пробник на {TRIAL_DAYS} дней.</li>
-<li>Скопируй ссылку-подписку из бота.</li>
-<li>В Happ: <b>Подписки → «+» → Ссылка</b> — вставь ссылку и обнови.</li></ol>
-<p>Внутри 11 профилей: ⚡ BZI Автоподбор · 🛡 BZI Антиглушилка · ▶️ BZI YouTube без рекламы · 🔒 BZI Германия Про и по странам: 🇳🇱 Нидерланды · 🇫🇮 Финляндия · 🇵🇱 Польша · 🇫🇷 Франция · 🇬🇧 Великобритания · 🇸🇪 Швеция · 🇺🇸 США.</p>
-</div></body></html>"""
-        self._send(200, page, "text/html; charset=utf-8")
+        # landing: сайт BezImeni VPN с пасхалками
+        self._send(200, landing_html(), "text/html; charset=utf-8")
 
 def start_http():
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
