@@ -8,7 +8,7 @@ MY VPN — Telegram-бот подписки в стиле KROT VPN (для Happ)
 
 Переменные окружения (см. .env.example):
   BOT_TOKEN          токен бота от @BotFather
-  ADMIN_USERNAME     юзернейм админа без @ (по умолчанию Dur0vEbanatik — админка только у него)
+  ADMIN_USERNAME     юзернейм админа без @ (по умолчанию BezImeniVpn_Admin — админка только у него)
   SERVICE_NAME       название подписки в Happ, например "KROT VPN"
   SUPPORT_USERNAME   юзернейм поддержки без @ (для кнопки и заголовка support-url)
   PUBLIC_BASE_URL    публичный URL сервиса, например https://myvpn.onrender.com
@@ -46,9 +46,9 @@ try:
 except ValueError:
     ADMIN_ID = 0
 # Админ — ТОЛЬКО этот аккаунт (без @, регистр не важен)
-ADMIN_USERNAME = (os.environ.get("ADMIN_USERNAME", "Dur0vEbanatik") or "Dur0vEbanatik").strip().lstrip("@").lower()
+ADMIN_USERNAME = (os.environ.get("ADMIN_USERNAME", "BezImeniVpn_Admin") or "BezImeniVpn_Admin").strip().lstrip("@").lower()
 SERVICE_NAME = os.environ.get("SERVICE_NAME", "MY VPN").strip() or "MY VPN"
-SUPPORT_USERNAME = (os.environ.get("SUPPORT_USERNAME") or "Dur0vEbanatik").strip().lstrip("@")
+SUPPORT_USERNAME = (os.environ.get("SUPPORT_USERNAME") or "BezImeniVpn_Admin").strip().lstrip("@")
 BOT_USERNAME = (os.environ.get("BOT_USERNAME") or "BezImeniVpn_Bot").strip().lstrip("@")
 PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "8000") or 8000)
@@ -1998,7 +1998,7 @@ def _tg_username(tg_id, username=""):
     return ""
 
 def is_admin(tg_id, username=""):
-    # Админка — только у @Dur0vEbanatik (ADMIN_USERNAME).
+    # Админка — только у @BezImeniVpn_Admin (ADMIN_USERNAME).
     # Первый /start админа больше НЕ назначает.
     if ADMIN_USERNAME:
         return _tg_username(tg_id, username) == ADMIN_USERNAME
@@ -2745,7 +2745,7 @@ def landing_html():
     page = page.replace("__AVATAR_URI__", avatar_uri)
     page = page.replace("__SERVICE_NAME__", html.escape(SERVICE_NAME))
     page = page.replace("__BOT_USERNAME__", html.escape(BOT_USERNAME))
-    page = page.replace("__SUPPORT_USERNAME__", html.escape(SUPPORT_USERNAME or "Dur0vEbanatik"))
+    page = page.replace("__SUPPORT_USERNAME__", html.escape(SUPPORT_USERNAME or "BezImeniVpn_Admin"))
     page = page.replace("__TRIAL_DAYS__", str(TRIAL_DAYS))
     return page
 
@@ -2886,7 +2886,7 @@ def main_menu(tg_id, username=""):
     if SUPPORT_USERNAME:
         rows.append([(f"url:💬 Поддержка @{SUPPORT_USERNAME}", f"https://t.me/{SUPPORT_USERNAME}")])
     if is_admin(tg_id, username):
-        rows.append([("👑 Админка (только ты)", "admin_menu")])
+        rows.append([("👑 Админка", "admin_menu")])
     return kb(rows)
 
 def admin_menu_kb():
@@ -3169,7 +3169,8 @@ def handle_message(msg):
     if chat_id is None or tg_id is None:
         return
     if text.startswith("/id"):
-        send_msg(chat_id, f"Твой Telegram ID: {tg_id}\nЮзернейм: @{username or '-'}\nАдминка в боте — только у @Dur0vEbanatik.")
+        _note = "\n👑 Админка — только у тебя." if is_admin(tg_id, username) else ""
+        send_msg(chat_id, f"Твой Telegram ID: {tg_id}\nЮзернейм: @{username or '-'}{_note}")
         return
     if text.startswith("/cancel"):
         set_state(tg_id, None)
@@ -3274,7 +3275,7 @@ def handle_callback(cb):
 
     # --- admin ---
     if data == "admin_menu":
-        answer_cb(cb_id); send_photo(chat_id, "avatar", "👑 Админка — только ты её видишь.", admin_menu_kb()); return
+        answer_cb(cb_id); send_photo(chat_id, "avatar", "👑 Админка", admin_menu_kb()); return
     if data == "admin_me":
         answer_cb(cb_id)
         me_kb = kb([
